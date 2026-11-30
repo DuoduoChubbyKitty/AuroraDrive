@@ -77,10 +77,11 @@ cd AuroraDrive
 
 **系统权限**：屏幕录制 + 辅助功能（系统设置 → 隐私与安全）
 
-**网络定位所需权限**：首次安装时在 App 内输入当前 macOS 管理员密码（无默认密码）。密码只经 `sudo -S` 标准输入传给系统，不写入参数、文件或日志。安装会创建两个 root LaunchDaemon：
+**网络定位所需权限**：首次安装时在 App 内输入当前 macOS 管理员密码（无默认密码）。密码只经 `sudo -S` 标准输入传给系统，不写入参数、文件或日志。安装会创建三个 root LaunchDaemon：
 
 - `com.aurora.bpf-setup`：每 3 秒修正 `/dev/bpf*` 权限
 - `com.aurora.priority`：每 5 秒对 AuroraDrive 执行 `renice -20`
+- `com.aurora.anomaly-agent`：按需启动的跨进程内存读取通道（客户端连上才拉起，空转 30 秒退出），供 Anomaly 后端读取游戏进程内存
 
 > ⚠️ **安全边界**：BPF 守护会把 `/dev/bpf*` 设为 `0666`，即本机所有用户进程均可读写抓包设备；性能守护会周期性把 AuroraDrive 提到 `nice -20`。这是功能设计。多用户或高安全要求的机器请先阅读 [`bpf-daemon.md`](docs/文档库/自动驾驶与功能/bpf-daemon.md)。
 

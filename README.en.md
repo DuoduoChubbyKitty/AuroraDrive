@@ -77,10 +77,11 @@ cd AuroraDrive
 
 **System permissions**: Screen Recording + Accessibility (System Settings → Privacy & Security)
 
-**Permissions for network positioning**: on first install, enter the current macOS admin password inside the app (no default password). The password is passed to the system only via `sudo -S` stdin; it is never written to arguments, files, or logs. Installation creates two root LaunchDaemons:
+**Permissions for network positioning**: on first install, enter the current macOS admin password inside the app (no default password). The password is passed to the system only via `sudo -S` stdin; it is never written to arguments, files, or logs. Installation creates three root LaunchDaemons:
 
 - `com.aurora.bpf-setup`: fixes `/dev/bpf*` permissions every 3 seconds
 - `com.aurora.priority`: runs `renice -20` on AuroraDrive every 5 seconds
+- `com.aurora.anomaly-agent`: an on-demand cross-process memory reader (started when a client connects, exits after 30s idle) used by the Anomaly backend to read the game process
 
 > ⚠️ **Security boundary**: the BPF daemon sets `/dev/bpf*` to `0666`, meaning every local user process can read and write the capture devices; the performance daemon periodically raises AuroraDrive to `nice -20`. This is by design. On multi-user or security-sensitive machines, read [`bpf-daemon.md`](docs/文档库/自动驾驶与功能/bpf-daemon.md) first.
 
