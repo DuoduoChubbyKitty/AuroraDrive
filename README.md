@@ -114,17 +114,20 @@ cd AuroraDrive
 ## 目录结构
 
 ```
-Sources/AuroraDrive/
-├── Agent/         AI 助手、工具注册表、降级状态机
-├── App/           应用主体、DriveState、地图与界面
-├── Capture/       屏幕捕获、录制、网络坐标采集
-├── Control/       按键注入、控制器
-├── Core/          进程主体、引擎主循环、进程间通信
-├── Inference/     模型推理、速度 OCR、任务 OCR、朝向读取
-├── Locate/        视觉定位、网络定位、定位决策与故障兜底
-├── Perception/    车道线、光流
-├── RL/            在线训练、策略头、壳模式
-└── ShmBridge/     POSIX shm_open 固定参数 C 桥（ESP 通道用）
+Sources/
+├── AuroraDrive/   主程序
+│   ├── Agent/         AI 助手、工具注册表、降级状态机
+│   ├── App/           应用主体、DriveState、地图与界面
+│   ├── Capture/       屏幕捕获、录制、网络坐标采集
+│   ├── Control/       按键注入、控制器
+│   ├── Core/          进程主体、引擎主循环、进程间通信
+│   ├── Inference/     模型推理、速度 OCR、任务 OCR、朝向读取
+│   ├── Locate/        视觉定位、网络定位、定位决策与故障兜底
+│   ├── Perception/    车道线、光流
+│   └── RL/            在线训练、策略头、壳模式
+├── NextUI/        新 UI（液态玻璃）独立模块，不进主工程编译
+├── NextUIPreview/ 新 UI 独立预览入口
+└── ShmBridge/     POSIX shm_open 固定参数 C 桥（跨进程通道用）
 Vendor/
 ├── OpenCVFlow/    OpenCV C 桥（光流、地图定位、引导线扫描）
 └── opencv/        OpenCV 静态库

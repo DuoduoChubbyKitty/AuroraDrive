@@ -114,17 +114,20 @@ Dual process + shared memory:
 ## Repository layout
 
 ```
-Sources/AuroraDrive/
-├── Agent/         AI assistant, tool registry, degradation state machine
-├── App/           app body, DriveState, map and UI
-├── Capture/       screen capture, recording, network coordinate capture
-├── Control/       key injection, controller
-├── Core/          process body, engine main loop, IPC
-├── Inference/     model inference, speed OCR, quest OCR, heading reader
-├── Locate/        visual positioning, network positioning, decision and failover
-├── Perception/    lane lines, optical flow
-├── RL/            online training, policy head, shell mode
-└── ShmBridge/     fixed-argument C bridge for shm_open (used by the ESP channel)
+Sources/
+├── AuroraDrive/   main app
+│   ├── Agent/         AI assistant, tool registry, degradation state machine
+│   ├── App/           app body, DriveState, map and UI
+│   ├── Capture/       screen capture, recording, network coordinate capture
+│   ├── Control/       key injection, controller
+│   ├── Core/          process body, engine main loop, IPC
+│   ├── Inference/     model inference, speed OCR, quest OCR, heading reader
+│   ├── Locate/        visual positioning, network positioning, decision and failover
+│   ├── Perception/    lane lines, optical flow
+│   └── RL/            online training, policy head, shell mode
+├── NextUI/        new UI (liquid glass) standalone module, not built into the main app
+├── NextUIPreview/ standalone preview entry for the new UI
+└── ShmBridge/     fixed-argument C bridge for shm_open (used by the IPC channels)
 Vendor/
 ├── OpenCVFlow/    OpenCV C bridge (optical flow, map localization, guide-line scan)
 └── opencv/        OpenCV static libraries
