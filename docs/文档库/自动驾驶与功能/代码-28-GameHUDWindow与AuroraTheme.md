@@ -71,7 +71,7 @@
 > 覆盖源文件：`Sources/AuroraDrive/App/GameHUDWindow.swift` + `Sources/AuroraDrive/App/AuroraTheme.swift`。
 > 行数会随源码变更漂移，本文已全部改用类型 / 方法 / 属性 / 枚举 case 名称引用，不再以行数或行号作为定位依据。
 >
-> **⚠️ 2026-09-25 重建说明**：本档原覆盖 `GameHUDWindow.swift` + `App/AutomationPanel.swift`——**`AutomationPanel` 已在 UI 大改版中删除（该类型在 `Sources/` 已不存在，属已删除的历史名，仅作留痕）**（其"驾驶开关/状态"职责由 MissionConsole 的 AutomationBigButton + RunStatusCard 承载，自动化技能入口由 SkillOverlay 承载）。本档现补上同为大改版产物的 AuroraTheme（全项目视觉令牌的唯一权威源）。
+> **⚠️ 2026-09-25 重建说明**：本档原覆盖 `GameHUDWindow.swift` + `App/AutomationPanel.swift`——**`AutomationPanel` 已在 UI 大改版中删除（该类型在 `Sources/` 已不存在，属已删除的历史名，仅作留痕）**（当时该职责由 MissionConsole 的 `AutomationBigButton` + `RunStatusCard` 承载、技能入口由 `SkillOverlay` 承载；这两个组件随后均已删除——现役状态入口为 `RunStatusCard`，技能入口为 AI 助手面板 `AgentSkillCenter`）。本档现补上同为大改版产物的 AuroraTheme（全项目视觉令牌的唯一权威源）。
 
 ## 一、GameHUDWindow 帧率 HUD（全文实现）
 
@@ -99,12 +99,12 @@
 
 | 组 | 令牌 | 值 | 网页对应 |
 |---|---|---|---|
-| 底色 | `void` | 0x03060B 不透明 | --void（纯黑阶梯最底） |
+| 底色 | `void` | 0x0B0A14 不透明 | --void（对齐 NextUI `space0`） |
 | 底色 | `s0/s1/s2/s3/s4` | 0x080F1A@0.55 → 0x1A2A44@0.96 | --s0..--s3（越往上越实） |
 | 玻璃 | `glass/glassFill/glassFill2/glassSolid` | 冰蓝调半透 | **黑色不透明玻璃质感**——无奶白/泛白感（用户 9-21 拍板） |
 | 发丝线 | `hair1..hair4` | 0x8CBEFF @ 0.10/0.17/0.28/0.42 | --hair 系列（极细描边） |
-| 主强调 | `ice/iceLo/iceHi/iceGlow/iceWash` | 0x4CC9FF 系列 | --ice（冰蓝发光） |
-| 语义 | `ok`(0x34E5AA) / `amber`(0xFFB648) / `danger`(0xFF5468) / `violet`(0xA98BFF) | 绿/橙/红/紫 | 状态色 |
+| 主强调 | `ice/iceLo/iceHi/iceGlow/iceWash` | 0x2DD4BF 系列（`iceHi` 提亮 0x64D4C6） | --ice（对齐 NextUI `accent`，青绿） |
+| 语义 | `ok`(0x34E5AA) / `amber`(0xFFB648) / `danger`(0xFF5468) / `violet`(0x8B5CF6) | 绿/橙/红/紫（`violet` 对齐 NextUI `accent2`） | 状态色 |
 | 文字 | `t1..t4` | 0xE9F3FF @ 1.0/0.62/0.36/0.20 | --txt 四级对比度（高对比，拒绝发灰） |
 | 圆角 | `r1..r4` | 8/12/15/20 | — |
 | 字体 | `mono(_:_)` / `sans(_:_)` / `label(_:)` | 等宽/无衬线/全大写小标签 | HUD 数字用 mono |

@@ -37,9 +37,9 @@
 | 自动速度胶囊 | `AutoSpeedPill` | 网页 .auto-speed |
 | 双圆表 | `DualGauge` / `GaugeDial` | 网页 .speed-hud |
 | 中栏 | `MidColumn` → `MiniMapCard` / `MiniMapCanvas` / **`MinimapMarkerLayer`** + `MapTileStore` / `MapTileCache` / `MapBaseImageProvider` / `MapTileImage` / `MapPin` / `MapCorner` / `NavLine` / `NavGuidance`（真实地图底图 13056）+ `HardwareBank` / `BankSwitch` + `PerceptionPickerCard` + `RunLogCard` | 小地图与工具栏 |
-| 右栏 | `RightColumn` → `AutomationBigButton` + `RunStatusCard` + `ControlRows` + **`LimitSection`（限速滑块）** + `SystemCard` | 控制区 |
+| 右栏 | `RightColumn` → `RunStatusCard` + `ControlRows` + **`LimitSection`（限速滑块）** + `SystemCard` | 控制区 |
 | 大地图浮层 | `MapOverlay` / `MapViewport` / `ClusterCacheStore` / `LargeMapCanvas` / `RoutePlanningOverlay` / `MarkerFilterBar` / `ClusterTooltip` / `MapScrollZoom`（NSViewRepresentable 拖拽/滚轮/捏合）/ `MapCtrlBtn` / `DecisionRail`（决策电路栏） | .ov#mapov |
-| 技能浮层 | `SkillOverlay` / `SkillRow` / `SkillGroup` | .ov#skov，width 572 |
+| 技能浮层 | **已移除**（源码注释：`.ov #skov`（自动化技能浮层 `SkillOverlay`）已移除） | 技能改由 AI 助手面板 `AgentSkillCenter` 承载 |
 | ContentView | `ContentView` / `ContentView.bootstrap()` | .app 整体布局；主时钟在 `bootstrap()` 内 |
 | 无头截图 | `MissionControlShot` | `--mc-shot` / `--mc-map` / `--mc-quest` 离屏渲染（测试用） |
 | AI 对话卡 | `AIChatCard` / `MessageBubble` / `AIChatStatic` | .ai-card，**LazyVStack 长会话优化** |
@@ -120,7 +120,7 @@ MissionConsole 的**每一个可点元素**背后都有真实执行路径（`Con
 - 限速滑块 ← `LimitSection` → `setSpeedLimit(_:reason:)`（优先级：用户手动不限速 > 自动速度 > 手动路况）
 - 6 档路况条 ← `applyRoadCondition(_:)`（极复杂自动置 `forceRuleMode`）
 - GEAR 齿轮带 ← `selectGear(_:)`（模型侧/规则侧人工干预）
-- 18 项技能 ← `SkillOverlay` → `AgentSkillCenter.toggleSkill`
+- 18 项技能 ← AI 助手面板（`AgentSkillCenter.toggleSkill`）；原 `.ov#skov` 技能浮层已移除
 
 ## 三-B、QuestCard 数据链（OCR → 先比后写落库，2026-10-06 新增核实）
 
@@ -173,7 +173,7 @@ MissionConsole 的**每一个可点元素**背后都有真实执行路径（`Con
 - QuestCard 数据全部来自 `@Observable DriveState`（`AuroraDriveApp.swift`）：`questName` / `locatorFound` / `locatorX` / `locatorY` / `locatorTarget` / `routePlan` 任一被赋值即触发观察它的视图（挂载处 `ViewportPanel` body）重算；`QuestCard` 本身无定时器、无动画、无 `onAppear` 副作用（`MissionConsole.swift`），纯读字段。
 - `QuestCard` 未定位时 `egoWorld` 传 nil（`ViewportPanel` 内的 `QuestCard(...)` 调用），直线距离落「--」。
 
-**给别的 AI 的提示**：改 MissionConsole 布局前先看网页原型（docs/文档库/探索文档/ui-prototypes/A-任务控制中心.好版备份-224710.html）——视觉规范以原型为准（纯黑底 #03060B、冰蓝强调 #4CC9FF、发丝线、玻璃拟态 token 全在 `AuroraTheme`）；布局参数（fr/gap/padding）从网页 CSS 等价翻译，不凭感觉调。
+**给别的 AI 的提示**：改 MissionConsole 布局前先看 `AuroraTheme` 的视觉令牌——底色 `Aurora.void`（0x0B0A14）、强调 `Aurora.ice` / `iceLo` / `iceHi`（0x2DD4BF 系列，`iceHi` 提亮 0x64D4C6）、发丝线 `hair1..hair4`、玻璃拟态 `glass` / `glassFill` / `glassFill2` / `glassSolid`；布局参数（fr/gap/padding）从网页 CSS 等价翻译，不凭感觉调。（原网页原型 `A-任务控制中心.好版备份-224710.html` 已不在仓库内。）
 
 **MissionConsole 文档至此完整**（结构总览级；每个子视图的细节按需查阅源码中对应类型的符号）。
 
@@ -213,11 +213,11 @@ MissionConsole 的**每一个可点元素**背后都有真实执行路径（`Con
 | `MapTileStore` / `MapTileCache` / `MapBaseImageProvider` | 同名 final class |
 | `MapTileImage` / `MapPin` / `MapCorner` / `NavLine` / `NavGuidance` | 同名 struct |
 | `HardwareBank` / `BankSwitch` / `PerceptionPickerCard` / `RunLogCard` | 同名 struct |
-| `RightColumn` / `AutomationBigButton` / `RunStatusCard` / `ControlRows` / `LimitSection` / `SystemCard` | 同名 struct |
+| `RightColumn` / `RunStatusCard` / `ControlRows` / `LimitSection` / `SystemCard` | 同名 struct |
 | `MapOverlay` / `MapViewport` / `ClusterCacheStore` / `LargeMapCanvas` | 同名 struct / final class |
 | `RoutePlanningOverlay` / `MarkerFilterBar` / `ClusterTooltip` | 同名 struct |
 | `MapScrollZoom` / `MapCtrlBtn` / `DecisionRail` | 同名 struct |
-| `SkillOverlay` / `SkillRow` / `SkillGroup` / `SkillGroup.of` | 同名 struct / enum / 枚举方法 |
+| ~~`SkillOverlay` / `SkillRow` / `SkillGroup`~~ | 已删除；技能入口改为 `AgentSkillCenter.toggleSkill` |
 | `ContentView` / `ContentView.bootstrap()` | `struct ContentView` / `bootstrap()` |
 | `MissionControlShot` / `renderQuestCardNow` / `renderQuestCard` | `enum MissionControlShot` / 两个静态方法 |
 | `AIChatCard` / `MessageBubble` / `AIChatStatic` | 同名 struct |

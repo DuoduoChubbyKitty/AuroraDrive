@@ -125,8 +125,8 @@ Sources/
 │   ├── Locate/        visual positioning, network positioning, decision and failover
 │   ├── Perception/    lane lines, optical flow
 │   └── RL/            online training, policy head, shell mode
-├── NextUI/        new UI (liquid glass) standalone module, not built into the main app
-├── NextUIPreview/ standalone preview entry for the new UI
+├── NextUI/        new UI (liquid glass) library; takes over the main window when AURORA_NEXT_UI=1, old UI by default
+├── NextUIPreview/ standalone preview entry (does not depend on the main app)
 └── ShmBridge/     fixed-argument C bridge for shm_open (used by the IPC channels)
 Vendor/
 ├── OpenCVFlow/    OpenCV C bridge (optical flow, map localization, guide-line scan)

@@ -190,11 +190,11 @@
 >
 > | 用途 | 旧（`Theme`） | **新（`Aurora`）** |
 > |---|---|---|
-> | 底色 | `bgPure` = 黑 | **`void`** = `0x03060B` |
+> | 底色 | `bgPure` = 黑 | **`void`** = `0x0B0A14` |
 > | 卡片底 | `bgCard` = 白 0.045 | **`glassFill`** = `0x0B1422` @0.72 |
 > | 卡片描边 | `bgCardEdge` = 白 0.08 | **`hair2`** = `0x8CBEFF` @0.17 |
-> | 主强调 | `cyan` = `#00E5FF` | **`ice`** = `0x4CC9FF` |
-> | 强调暗 | `cyanDim` = cyan×0.55 | **`iceLo`** = `0x4CC9FF` @0.34 |
+> | 主强调 | `cyan` = `#00E5FF` | **`ice`** = `0x2DD4BF` |
+> | 强调暗 | `cyanDim` = cyan×0.55 | **`iceLo`** = `0x2DD4BF` @0.34 |
 > | 极速/警示 | `orangeRed` = (1,0.36,0.22) | **`amber`** = `0xFFB648` |
 > | 危险 | `danger` = (1,0.24,0.28) | **`danger`** = `0xFF5468`（值也变了） |
 > | 正文 | `textPrimary` = 白 | **`t1`** = `0xE9F3FF` |
