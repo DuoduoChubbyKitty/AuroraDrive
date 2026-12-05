@@ -125,7 +125,7 @@ Sources/
 │   ├── Locate/        视觉定位、网络定位、定位决策与故障兜底
 │   ├── Perception/    车道线、光流
 │   └── RL/            在线训练、策略头、壳模式
-├── NextUI/        新 UI（液态玻璃）库；AURORA_NEXT_UI=1 时接管主窗口，默认仍用旧 UI
+├── NextUI/        新 UI（液态玻璃）库，默认界面；AURORA_NEXT_UI=0 时可回退旧 UI
 ├── NextUIPreview/ 新 UI 独立预览入口（不依赖主程序）
 └── ShmBridge/     POSIX shm_open 固定参数 C 桥（跨进程通道用）
 Vendor/

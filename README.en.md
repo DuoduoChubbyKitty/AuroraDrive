@@ -125,7 +125,7 @@ Sources/
 │   ├── Locate/        visual positioning, network positioning, decision and failover
 │   ├── Perception/    lane lines, optical flow
 │   └── RL/            online training, policy head, shell mode
-├── NextUI/        new UI (liquid glass) library; takes over the main window when AURORA_NEXT_UI=1, old UI by default
+├── NextUI/        new UI (liquid glass) library, the default UI; AURORA_NEXT_UI=0 falls back to the old UI
 ├── NextUIPreview/ standalone preview entry (does not depend on the main app)
 └── ShmBridge/     fixed-argument C bridge for shm_open (used by the IPC channels)
 Vendor/
