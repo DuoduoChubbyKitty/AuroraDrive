@@ -196,7 +196,8 @@
 
 `DriveState.stepPositioningFailover()` 每 tick 推进一次，判据由 `NetworkFailoverMonitor.step(_:)` 给出：
 
-- **接管条件**（三条连续满足 150 tick，15Hz 下约 10 秒）：正在驾驶、画面在动（游戏在跑）、网络不健康；
+- **接管条件**（四条连续满足 `ticksToEngage`，默认 150 tick ≈ 15Hz 下 10 秒）：正在驾驶、画面在动（`framesAdvanced`）、**游戏进程在跑**（`gameRunning`）、网络不健康；
+  `gameRunning` 与 `framesAdvanced` **不可互相替代**：游戏没开时采集仍会出帧，前者为假而后者为真——只看帧在动会把「桌面在刷新」误判成「游戏在跑」。判据由 `GameProcessProbe` 提供（与注入链路同一套可执行路径白名单：`/异环.app/Contents/MacOS/异环` 或 `_nosandbox` 变体）；
 - **恢复条件**（连续 75 tick，约 5 秒）：抓包器有流量且 pose 为 `live`；
 - **`stale` 算健康** —— 游戏十几秒才一个包，包间隙本就是 `stale`，当成故障会天天误切；
 - 恢复判据**直读抓包器**（`CoordinateCapture.hasRecentTraffic` + `readWithTier`）而非 `networkLocateMode`：
