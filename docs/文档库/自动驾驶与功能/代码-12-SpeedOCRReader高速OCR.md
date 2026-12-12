@@ -1,5 +1,5 @@
 # 代码-12 SpeedOCRReader 高速 OCR
-> 覆盖源文件：`Sources/AuroraDrive/Inference/SpeedOCRReader.swift`（2026-11-10 `wc -l` 实测行数 1939；本篇原按早期 1452 版本的规模编写，含 2026-11-10「模型加载移出 init」改造）。基于当前仓库逐单元编写。
+> 覆盖源文件：`Sources/AuroraDrive/Inference/SpeedOCRReader.swift`（2026-12-12 `wc -l` 实测行数 1912；本篇原按早期 1452 版本的规模编写，含 2026-11-10「模型加载移出 init」改造，2026-12-12 模型加载改为懒加载 prepareModels / ensureModelsLoaded）。基于当前仓库逐单元编写。
 >
 > **引用约定**：本文旧版以「文件:行号」定位代码，行号随源码演进大面积失效。现已全面改为**引用真实符号名**（类型 / 函数 / 属性 / 常量 / 枚举 / 环境变量 / CLI 开关），全文不再出现任何行号；所有符号均可在 `Sources/AuroraDrive/Inference/SpeedOCRReader.swift` 按名检索到。
 >
