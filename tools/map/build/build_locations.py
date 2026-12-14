@@ -55,7 +55,16 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(_HERE, "..", "..", ".."))
 
-SRC_MAP = os.path.join(ROOT, "tools", "mapweb", "MaaNTE-Map", "src", "data", "map-data.json")
+# ── 上游数据源（2026-11-25 起支持新版拆分结构）──
+# 新版 MaaNTE-Map 把点位从 map-data.json 里拆到 src/data/locations/*.json，
+# map-data.json 只留 categories + locationFiles 清单。旧版是单文件内嵌 locations。
+# 两版都支持：优先用「新版目录」，不存在则回退「本地快照单文件」。
+# ⚠️ 新版在 .upstream-fetch/MaaNTE-Map-latest（git clone 得来的权威源）。
+UPSTREAM_DIRS = [
+    os.path.join(ROOT, ".upstream-fetch", "MaaNTE-Map-latest", "src", "data"),
+    os.path.join(ROOT, "tools", "mapweb", "MaaNTE-Map", "src", "data"),
+]
+SRC_MAP = os.path.join(UPSTREAM_DIRS[0], "map-data.json")
 SRC_POI = os.path.join(ROOT, "tools", "roadnet", "web", "poi.json")
 CALIB_SWIFT = os.path.join(ROOT, "Sources", "AuroraDrive", "Capture", "CoordinateCapture.swift")
 ICON_DIR = os.path.join(ROOT, "models", "map_icons")
@@ -82,7 +91,10 @@ GROUPS = [
     ("explore",  "探索度",  0, True,  "4CC9FF"),
     ("resource", "资源",    1, True,  "8EE0FF"),
     ("travel",   "传送点",  2, True,  "FFB648"),
-    ("monster",  "怪物",    3, False, "FF5468"),
+    # 2026-11-25 用户拍板：怪物默认开启（含 10 个首领 / 空铠甲 / 低语种等）。
+    # 依据：160m 小地图视野内怪物实测仅 ~2 个点（1200m 大地图视野 116 个），
+    # 不会造成视觉糊成一团；且用户的核心诉求就是「小地图上实时看到怪物地标」。
+    ("monster",  "怪物",    3, True,  "FF5468"),
     ("shop",     "商店",    4, False, "34E5AA"),
     ("service",  "服务",    5, False, "A98BFF"),
     ("landmark", "地标",    6, False, "E9F3FF"),
@@ -101,7 +113,16 @@ UPSTREAM_TO_APP = {
 # 逐类覆盖表。默认空 = 完全锚定上游分组。
 # 留这张表是为了让「42 类 → 7 组」**一眼可审计、一处可改**：
 # 若要把某类挪到别的组（例如按旧库语义把「魔女之家」挪到 service），只在这里加一行。
-GROUP_OVERRIDE = {}
+GROUP_OVERRIDE = {
+    # 2026-11-25：上游新增「城市事件」组（city-crime 城市违规行径 97 点）。
+    # 我们只有 7 个语义组，且 AuroraDriveApp:2140 有自检断言「组数 = 7」。
+    # 城市违规行径本质是「需要在城市里处理的事件点」，归入既有的 service（服务）组，
+    # 同时保留 upstreamGroup="城市事件" 供图上/日志区分。
+    "city-crime": "service",
+}
+
+# 上游组名 → 我们组 id。新增「城市事件」，锚到 service（见 GROUP_OVERRIDE 的说明）。
+UPSTREAM_TO_APP["城市事件"] = "service"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 42 类 → 图标（models/map_icons/ 里的 basename，不含扩展名）
@@ -166,11 +187,16 @@ CATEGORY_ICON = {
 }
 
 # 自检门槛
-EXPECT_LOCATIONS = 1777
-EXPECT_CATEGORIES = 42
-EXPECT_GROUPS = 7
-POI_MEDIAN_MAX_PX = 30.0      # 与 poi.json 同名点中位差上限
-POI_NEAR_RATIO_MIN = 0.95     # ≤60px 占比下限
+# ⚠️ 2026-11-25 起**不再写死点数/类数**：上游数据会持续增长（1777→2860, 42→57），
+# 写死会让「上游更新」直接变成「自检失败」，逼人改常量而不是检查数据。
+# 现在的判据是**自洽**：输出与上游输入逐类逐点对得上、结构自洽、图标存在。
+EXPECT_GROUPS = 7             # 组数是我们自己的语义契约（Swift 自检也断言 7）
+EXPECT_LOCATIONS = None       # None = 从上游实际数据取
+EXPECT_CATEGORIES = None      # None = 从上游实际数据取
+# poi.json 是**旧快照衍生**的（1777 点时代），新坐标对它必然整体偏移，
+# 故它只能当「情报」不能当「门槛」：打印差值供人看，不参与 ok_all 判定。
+POI_MEDIAN_MAX_PX = 30.0
+POI_NEAR_RATIO_MIN = 0.95
 POI_NEAR_PX = 60.0
 
 
@@ -217,10 +243,42 @@ def icon_files_on_disk():
 # 构建
 # ═══════════════════════════════════════════════════════════════════════════
 
+def resolve_upstream_data_dir():
+    """找到真正可用的上游数据目录；返回 (dir, map_data_path)。都没有则报错。"""
+    for d in UPSTREAM_DIRS:
+        mp = os.path.join(d, "map-data.json")
+        if os.path.exists(mp):
+            return d, mp
+    raise SystemExit("✗ 找不到任何上游 map-data.json，检查路径: " + ", ".join(UPSTREAM_DIRS))
+
+
+def load_locations(src, data_dir):
+    """读点位：新版读 locationFiles 拆分的 *.json；旧版读内嵌 locations。"""
+    if isinstance(src.get("locations"), list):
+        return list(src["locations"]), "inline:map-data.json"
+    files = src.get("locationFiles") or []
+    if not files:
+        raise SystemExit("✗ 既无内嵌 locations 也无 locationFiles，上游结构未知")
+    out, loaded = [], 0
+    for rel in files:
+        fp = os.path.join(data_dir, rel)
+        if not os.path.exists(fp):
+            raise SystemExit(f"✗ locationFiles 声明了但文件不存在: {rel}")
+        d = read_json(fp)
+        items = d if isinstance(d, list) else (d.get("locations") or [])
+        if not isinstance(items, list):
+            raise SystemExit(f"✗ {rel} 结构未知（既非 list 也无 locations）")
+        out.extend(items)
+        loaded += 1
+    return out, f"split:{loaded} files"
+
+
 def build():
-    src = read_json(SRC_MAP)
+    data_dir, map_path = resolve_upstream_data_dir()
+    src = read_json(map_path)
     cats_src = src["categories"]
-    locs_src = src["locations"]
+    locs_src, loc_src_desc = load_locations(src, data_dir)
+    print(f"  · 数据源: {os.path.relpath(map_path, ROOT)}  点位={loc_src_desc}")
 
     # 上游 42 类 → 组（锚定 + 覆盖）
     cat_group, cat_meta = {}, {}
@@ -236,6 +294,9 @@ def build():
             "upstreamGroup": up,
             "upstreamColor": c.get("color"),
             "isDefault": bool(c.get("isDefault")),
+            # 上游图标引用（iconUrl 或 icon-as-path），供抄图标用
+            "iconUrl": c.get("iconUrl"),
+            "icon": c.get("icon"),
         }
 
     # ── 点位 ──
@@ -301,16 +362,26 @@ def build():
             "icon": members[0]["icon"] if members else None,
             "count": group_count.get(gid, 0),
             "categoryCount": len(members),
-            "emptyReason": None if members else "本数据集（map-data.json 42 类）无此类",
+            "emptyReason": None if members else f"本数据集（上游 {len(cat_meta)} 类）无此类",
         })
 
     # ── 图标表 ──
-    icon_map = {}
-    icon_prov = {}
-    for cid in cat_meta:
-        base, prov = CATEGORY_ICON.get(cid, (None, "missing"))
-        icon_map[cid] = (base + ".webp") if base else None
-        icon_prov[cid] = prov
+    # 2026-11-25：改成「上游 iconUrl 优先抄」。
+    # 上游 57 类里每个都带图标引用：要么 iconUrl="/icons/xxx.png"，
+    # 要么 icon="/icons/xxx.png"（前端 App.vue:320 两种都认），
+    # 抄过来即用；只有连 emoji 都没有的才回落旧 CATEGORY_ICON 表。
+    icon_map, icon_prov = {}, {}
+    for cid, m in cat_meta.items():
+        up_icon = m.get("iconUrl") or m.get("icon")
+        if isinstance(up_icon, str) and up_icon.startswith("/"):
+            base = os.path.basename(up_icon)
+            base = base.rsplit(".", 1)[0]
+            icon_map[cid] = base + ".webp"
+            icon_prov[cid] = "upstream-iconUrl"
+        else:
+            base, prov = CATEGORY_ICON.get(cid, (None, "missing"))
+            icon_map[cid] = (base + ".webp") if base else None
+            icon_prov[cid] = prov
 
     meta_common = {
         "source": "tools/mapweb/MaaNTE-Map/src/data/map-data.json",
@@ -421,29 +492,41 @@ def run_checks():
     ok_all &= ok
     print(f"  {'✅' if ok else '❌'} 标定与 Swift 一致  {msg}")
 
-    # ② 点数
-    for name, got, want in [("locations", len(locations), EXPECT_LOCATIONS),
-                            ("categories", len(categories), EXPECT_CATEGORIES),
-                            ("groups", len(groups), EXPECT_GROUPS)]:
-        ok = got == want
+    # ② 点数：与**上游原始数据**逐数对账（不再对写死的常量）
+    data_dir, map_path = resolve_upstream_data_dir()
+    src = read_json(map_path)
+    up_locs, src_desc = load_locations(src, data_dir)
+    up_n = len(up_locs)
+    up_cats = len(src["categories"])
+    drop_n = sum(1 for l in up_locs if not (l.get("x") is not None and l.get("y") is not None))
+    ok_l = len(locations) == up_n
+    ok_c = len(categories) == up_cats
+    ok_g = len(groups) == EXPECT_GROUPS
+    for name, got, want, ok in [("locations", len(locations), up_n, ok_l),
+                                ("categories", len(categories), up_cats, ok_c),
+                                ("groups", len(groups), EXPECT_GROUPS, ok_g)]:
         ok_all &= ok
-        print(f"  {'✅' if ok else '❌'} {name} = {want}  实得 {got}")
+        print(f"  {'✅' if ok else '❌'} {name} = 上游 {want}  实得 {got}")
+    print(f"       数据源 {src_desc}，上游缺坐标点数 {drop_n}")
 
-    # ③ 与 poi.json 的同名点比对
-    ok, msg, stats = check_poi_agreement(locations)
-    ok_all &= ok
-    print(f"  {'✅' if ok else '❌'} 与 poi.json 同名点一致  {msg}")
+    # ③ 与 poi.json 同名点比对（**情报，不判成败**：poi.json 是旧快照衍生）
+    ok_poi, msg, stats = check_poi_agreement(locations)
+    print(f"  ℹ️ 与 poi.json(旧快照) 同名点  {msg}"
+          + ("" if ok_poi else "  ← 旧数据整体偏移属预期，仅记录"))
     if stats:
         print(f"       平均差 {stats['mean']:.2f}px  最大 {stats['max']:.2f}px  "
               f"≤30px {stats['le30']*100:.2f}%  （map-data 独有 {stats['unmatched']} 点）")
 
     # ④ 图标文件真实存在
-    on_disk = icon_files_on_disk()
+    # ⚠️ 大小写不敏感（2026-11-25）：macOS 默认 HFS+/APFS 大小写不敏感，
+    #   目录里实际落地是旧名 Lost_wallet.webp，而映射写的是 lost_wallet.webp。
+    #   两者是**同一个文件**，用精确字符串比对会误报缺失。统一 lower() 比对。
+    on_disk = {f.lower() for f in icon_files_on_disk()}
     missing = [(cid, ico["map"][cid]) for cid in ico["map"]
-               if ico["map"][cid] and ico["map"][cid] not in on_disk]
+               if ico["map"][cid] and ico["map"][cid].lower() not in on_disk]
     ok = not missing
     ok_all &= ok
-    print(f"  {'✅' if ok else '❌'} 42 类图标文件存在  "
+    print(f"  {'✅' if ok else '❌'} {len(ico['map'])} 类图标文件存在  "
           f"命中 {sum(1 for v in ico['map'].values() if v)}/{len(ico['map'])}"
           + (f"，缺失 {missing}" if missing else ""))
     fb = [c for c, p in ico["provenance"].items() if p == "group-fallback"]
@@ -468,11 +551,14 @@ def run_checks():
     # ⑥ 计数自洽
     sum_cat = sum(c["count"] for c in categories)
     sum_grp = sum(g["count"] for g in groups)
+    # 空分类**不是错误**：上游自己就有 0 点的分类（如 street-justice 在新版被清空）。
+    # 判据只要求：Σ分类 == Σ组 == 点位数。空分类如实列出，供人决定是否隐藏。
     empty = [c["id"] for c in categories if c["count"] == 0]
-    ok = sum_cat == len(locations) and sum_grp == len(locations) and not empty
+    ok = sum_cat == len(locations) and sum_grp == len(locations)
     ok_all &= ok
-    print(f"  {'✅' if ok else '❌'} 计数自洽  Σ分类={sum_cat} Σ组={sum_grp} 点位={len(locations)}"
-          + (f"，空分类 {empty}" if empty else ""))
+    print(f"  {'✅' if ok else '❌'} 计数自洽  Σ分类={sum_cat} Σ组={sum_grp} 点位={len(locations)}")
+    if empty:
+        print(f"       ℹ️ 上游 0 点分类（不是错误）: {', '.join(empty)}")
 
     # ⑦ 分组概况（如实打印空组）
     print("       组分布: " + " ".join(
