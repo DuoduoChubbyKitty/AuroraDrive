@@ -1,0 +1,373 @@
+// SPDX-FileCopyrightText: 2026 DuoduoChubbyKitty
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// ============================================================================
+//  ESPOverlayWindow.swift — 游戏画面上的实时框框（ESP 浮层）
+//
+//  【本文件要解决的问题】
+//  用户的核心需求：「在游戏画面上实时显示框框」，而且反复强调**画在游戏屏幕上，
+//  不是画在 AuroraDrive 的预览框里**。所以这不是一个 SwiftUI 视图，而是一个
+//  **独立的全屏透明窗口**，压在游戏窗口之上。
+//
+//  【为什么复用 GameHUDWindow 的机制，而不是另造一套】
+//  `App/GameHUDWindow.swift` 已经把「窗口能盖在全屏游戏上」这件事摸透了：
+//    · `level = .screenSaver`        —— 压过游戏的全屏窗口
+//    · `.fullScreenAuxiliary`        —— 跟着游戏进入全屏 Space（否则全屏即消失）
+//    · `ignoresMouseEvents = true`   —— 绝不拦截游戏操作
+//    · `CGDisplayBounds(CGMainDisplayID())` 定位 —— 不受 app 激活状态影响
+//  这四条任何一条写错，浮层就是「看不见」或「挡住游戏」。本文件照抄它们，
+//  只在「内容」上做文章：GameHUDWindow 放的是一个 NSTextField，这里放
+//  `NSHostingView` 包一层 SwiftUI Canvas。
+//
+//  【⚠️ 硬红线：绝不创建不透明/全屏黑遮罩】
+//  项目有过一次事故 —— 用一个 layer=125 的全屏不透明黑窗盖住用户两块屏幕，
+//  造成实际损失。所以本文件的窗口必须同时满足：
+//    ① `isOpaque = false`
+//    ② `backgroundColor = .clear`（**不是** 半透明黑 —— 那是 HUD 的写法，
+//        HUD 只有 168×46 一小块，本窗口是整屏尺寸，铺黑底等于遮蔽屏幕）
+//    ③ `ignoresMouseEvents = true`
+//    ④ 只在 `AuroraFlags.espOverlay == 1` 时才创建（默认关，见开关注释）
+//  四条缺一不可。任何人想改这里，先读这一段。
+//
+//  【为什么用 NSHostingView + Canvas，而不是自定义 NSView.draw】
+//  ① 项目里所有 SwiftUI 绘制都是 Canvas（`MinimapGuideOverlay` /
+//     `MaskOverlay` 等），新写一套 NSView 绘制会引入第二种坐标约定；
+//  ② Canvas 的 `context.stroke(Path)` 对「几十个矩形」的开销可忽略，
+//     且天然支持圆角/虚线/文字，不需要自己处理 CGContext 状态。
+//  ③ 关键：**增量刷新**靠的是「只更新 @Observable 里的数组 + 只重绘 Canvas」，
+//     而不是重建整个窗口/视图树（见 `ESPOverlayModel.frames` 的注释）。
+//
+//  【坐标转换】
+//  写端（Anomaly/UE5）给的是**视口内归一化坐标**，原点左上、y 向下；
+//  macOS 屏幕坐标原点左下、y 向上。转换只有一处，见
+//  `ESPOverlayGeometry.screenRect` —— 所有绘制必须走它，不要在别处手写转换。
+// ============================================================================
+
+import SwiftUI
+import AppKit
+
+// ============================================================================
+// MARK: - 坐标几何
+// ============================================================================
+
+/// 归一化视口坐标 → 屏幕坐标的唯一转换点。
+///
+/// 为什么单独抽出来：坐标翻转是这类浮层**最常见**的错误来源（框上下颠倒、
+/// 整体偏移一个屏幕高度），而且它错了以后「看起来只是位置不对」，
+/// 很容易被当成「数据不准」去排查上游。集中到一处 + 自检断言，
+/// 让这类错误在 `--esp-selftest` 里立刻暴露。
+enum ESPOverlayGeometry {
+
+    /// 把一条归一化实体转成窗口内坐标（窗口原点左下，尺寸为屏幕点尺寸）。
+    ///
+    /// - Parameters:
+    ///   - entity: 归一化包围盒（左上原点，y 向下，范围 [0,1]）
+    ///   - size: 窗口尺寸（点）
+    /// - Returns: 窗口内矩形（原点左下，y 向上）。越界部分会被 SwiftUI 自动裁掉。
+    static func screenRect(for entity: EspEntity, in size: CGSize) -> CGRect {
+        // ① 归一化 → 窗口像素（左上原点）
+        let px = entity.x * size.width
+        let py = entity.y * size.height
+        let pw = entity.width * size.width
+        let ph = entity.height * size.height
+        // ② y 翻转：左上原点 → 左下原点
+        //    左上原点的 top=py，对应左下原点的 y = size.height - py - ph
+        let flippedY = size.height - py - ph
+        return CGRect(x: px, y: flippedY, width: pw, height: ph)
+    }
+
+    /// 是否值得画（太小/太扁的框在屏幕上就是一条噪点线，画了反而干扰视线）。
+    static func isVisible(entity: EspEntity) -> Bool {
+        guard entity.width > 0, entity.height > 0 else { return false }
+        // 宽或高小于 0.3% 屏幕的框：在 4K 屏上约 12px，再小就没有识别价值
+        return entity.width >= 0.003 && entity.height >= 0.003
+    }
+}
+
+// ============================================================================
+// MARK: - 数据模型（@Observable，只驱动 Canvas 重绘）
+// ============================================================================
+
+/// 浮层的数据源。
+///
+/// 【性能关键：为什么不把 entities 塞进 DriveState】
+/// `DriveState` 是 `@Observable` 的巨型状态对象，任何字段变化都会让**整个
+/// 主窗口的视图树**重新求值。ESP 是 30Hz 变化的数据 —— 放进 DriveState 等于
+/// 每秒 30 次重算整个 SwiftUI 界面（项目里已经反复踩过这个坑：「先比后写」
+/// 的注释到处都是）。
+/// 这里用一个**独立的小 @Observable 对象**，只有它自己的 `revision` 变化，
+/// 而唯一读它的视图是浮层里那个 Canvas —— 重绘范围被限制在浮层内。
+@MainActor
+@Observable
+final class ESPOverlayModel {
+
+    /// 当前要画的实体（归一化坐标）。
+    ///
+    /// 【为什么用 revision 而不是直接观察 entities】
+    /// `entities` 是数组，30Hz 赋新值会让 SwiftUI 每帧比较整个数组。
+    /// 用 `revision: UInt64` 单调递增做「有变化」的信号，Canvas 只依赖
+    /// revision，成本是 O(1) 的整数比较；数组本身是普通存储属性，
+    /// 绘制时直接读（同一次主线程 tick 内不会变）。
+    private(set) var revision: UInt64 = 0
+    private(set) var entities: [EspEntity] = []
+
+    /// 通道健康状态（用于诊断显示，不影响绘制）
+    private(set) var channelState: String = "未连接"
+
+    /// 更新一帧。
+    ///
+    /// **先比后写**（项目通用约定）：内容没变就不动 revision，
+    /// 避免「游戏暂停但通道还在发同样数据」时白刷 Canvas。
+    func update(entities newEntities: [EspEntity], state: String) {
+        if channelState != state { channelState = state }
+        guard newEntities != entities else { return }
+        entities = newEntities
+        revision &+= 1
+    }
+
+    /// 清空（通道断开 / 数据过期 / 游戏退出）。
+    func clear(state: String) {
+        if channelState != state { channelState = state }
+        guard !entities.isEmpty else { return }
+        entities = []
+        revision &+= 1
+    }
+}
+
+// ============================================================================
+// MARK: - 绘制视图（Canvas）
+// ============================================================================
+
+/// 浮层的唯一内容：一块铺满窗口的透明 Canvas，画所有框。
+///
+/// 【为什么整个视图树只有一个 Canvas】
+/// 每条实体画成独立 SwiftUI 视图（ForEach + Rectangle）会在实体数上产生
+/// N 个视图标识和 N 次布局 —— 30Hz 下这是纯浪费。Canvas 一个视图、一次
+/// 绘制回调里画完所有框，实体数只影响绘制循环次数，不影响视图树规模。
+struct ESPOverlayCanvas: View {
+
+    /// 数据源。用 `@Bindable` 只为观察 `revision`。
+    var model: ESPOverlayModel
+
+    var body: some View {
+        // revision 在这里被读取 → SwiftUI 建立依赖 → 值变化时只重绘本 Canvas
+        let _ = model.revision
+        Canvas { context, size in
+            // 每次重绘时取**快照**：绘制过程中数据被替换也不会画出一半新一半旧
+            let entities = model.entities
+            for entity in entities where ESPOverlayGeometry.isVisible(entity: entity) {
+                draw(entity: entity, in: &context, size: size)
+            }
+        }
+        // 双保险：即使窗口 ignoresMouseEvents 因某种原因失效，视图也不能吃事件
+        .allowsHitTesting(false)
+    }
+
+    /// 画一个框 + 它的标签。
+    private func draw(entity: EspEntity, in context: inout GraphicsContext, size: CGSize) {
+        let rect = ESPOverlayGeometry.screenRect(for: entity, in: size)
+        let color = Color(.sRGB, red: entity.red, green: entity.green,
+                          blue: entity.blue, opacity: entity.alpha)
+
+        // 自车用更粗的线（一眼区分「我」和「别人」）
+        let lineWidth: CGFloat = entity.category == .selfVehicle ? 2.5 : 1.5
+        // 危险目标加一圈外发光：画两遍（外粗内细）是最便宜的"描边"做法，
+        // 不需要 shadow 滤镜（Canvas 的滤镜在 30Hz 下开销量不可忽略）
+        if entity.category == .hazard {
+            context.stroke(Path(rect),
+                           with: .color(color.opacity(0.35)),
+                           style: StrokeStyle(lineWidth: lineWidth + 3, lineCap: .round))
+        }
+        context.stroke(Path(rect),
+                       with: .color(color),
+                       style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+
+        guard !entity.label.isEmpty else { return }
+        // 标签画在框的上方外侧；框顶贴到屏幕顶部时改画到框内，避免被裁掉
+        let labelText = Text(entity.label)
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .foregroundStyle(color)
+        let labelY = rect.maxY + 2 <= size.height ? rect.maxY + 2 : rect.minY + 2
+        context.draw(labelText, at: CGPoint(x: rect.minX, y: labelY), anchor: .bottomLeading)
+    }
+}
+
+// ============================================================================
+// MARK: - 浮层窗口
+// ============================================================================
+
+/// ESP 浮层窗口管理器（生命周期、窗口层级、数据拉取）。
+///
+/// 与 `GameHUDWindow` 并列存在、互不干扰：
+///   · GameHUDWindow —— 168×46 的帧率 HUD（半透明黑底，可读性优先）
+///   · 本类 —— 整屏透明的框框层（**不能有底色**，见文件头红线）
+@MainActor
+final class ESPOverlayWindow {
+
+    private var window: NSWindow?
+    private let model = ESPOverlayModel()
+    private let reader = EspChannelReader()
+    private var lastRefresh: Double = 0
+    private var lastFrameAt: Double = 0
+    private var hasFrame = false
+
+    /// 浮层是否已安装
+    var isInstalled: Bool { window != nil }
+    /// 诊断字符串（日志/自检用）
+    var debugState: String {
+        guard let w = window else { return "未安装 channel=\(reader.debugState)" }
+        return "visible=\(w.isVisible) level=\(w.level.rawValue) frame=\(w.frame) "
+            + "entities=\(model.entities.count) channel=\(model.channelState)"
+    }
+    /// 最近一次成功读到的实体数（自检断言用）
+    var currentEntityCount: Int { model.entities.count }
+
+    /// 安装浮层（幂等）。
+    ///
+    /// 返回 Bool 而不是静默失败：调用方（DriveState）需要知道「为什么没装」，
+    /// 日志里要能看出是「开关没开 / 引擎进程 / 无 NSApp」哪一种。
+    @discardableResult
+    func install() -> Bool {
+        if window != nil { return true }
+        // 开关默认关：全屏尺寸窗口不默认创建（见 AuroraFlags.espOverlay 注释）
+        guard AuroraFlags.espOverlay else {
+            print("[ESP] AURORA_ESP_OVERLAY 未开启（默认关）→ 跳过浮层安装")
+            return false
+        }
+        // 与 GameHUDWindow 同一条自我保护：引擎进程（--engine）没有 NSApplication
+        // 上下文，在其中建 NSWindow 会触发 AppKit 断言崩溃
+        // （NSViewSetCurrentlyBuildingLayerTreeForDisplay）。这条教训在 HUD 与
+        // MapWindow 里都记过，这里必须照抄。
+        guard NSApp != nil else {
+            print("[ESP] 无 NSApplication 上下文（引擎进程）→ 跳过浮层安装")
+            return false
+        }
+
+        // 窗口铺满主屏。为什么用 CGDisplayBounds 而不是 NSScreen.frame：
+        // app 未激活 / 从 shell 启动时 NSScreen.main 会返回异常值（项目已两次踩坑）。
+        let display = CGDisplayBounds(CGMainDisplayID())
+        let win = NSWindow(contentRect: display,
+                           styleMask: [.borderless],
+                           backing: .buffered,
+                           defer: false)
+        // 与 HUD 同款标识：主窗口置前逻辑会跳过所有带 AuroraAux 前缀的窗口
+        win.identifier = NSUserInterfaceItemIdentifier("AuroraAuxESP")
+        // ⚠️ 红线三条：不透明=false、底色=全透明、不吃鼠标事件
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.ignoresMouseEvents = true
+        win.hasShadow = false
+        win.isMovable = false
+        // 浮层不该出现在截图/录屏里抢镜 —— 但也不能用 sharingType = .none，
+        // 否则 ScreenCaptureKit 抓不到游戏时会影响别的判断。保持默认（参与合成）。
+        win.level = .screenSaver                       // ★ 压过全屏游戏（同 GameHUDWindow:69）
+        win.collectionBehavior = [.canJoinAllSpaces,   // 所有 Space 都跟随
+                                  .stationary,         // 不随 Space 切换移动
+                                  .ignoresCycle,       // 不进 Cmd+Tab 循环
+                                  .fullScreenAuxiliary] // ★ 跟随游戏进入全屏 Space
+        // 贴上 SwiftUI 内容。`ignoresSafeArea` 让 Canvas 铺满整屏（含刘海/菜单栏区域），
+        // 否则坐标系原点会偏离 CGDisplayBounds，所有框整体错位。
+        let host = NSHostingView(rootView: ESPOverlayCanvas(model: model)
+            .ignoresSafeArea()
+            .allowsHitTesting(false))
+        host.autoresizingMask = [.width, .height]
+        win.contentView = host
+        // 显式设一次 frame：contentRect 传入的分辨率在带刘海/外接屏上偶尔会被
+        // 系统按 safe area 缩进，setFrame 到 display bounds 保证坐标系与屏幕一致。
+        win.setFrame(display, display: false)
+        win.orderFrontRegardless()
+        window = win
+
+        print("[ESP] 浮层已安装（screenSaver + fullScreenAuxiliary + clear + no-mouse，"
+              + "\(Int(display.width))×\(Int(display.height)) @ \(Int(display.minX)),\(Int(display.minY))）")
+        return true
+    }
+
+    /// 卸载（关窗 + 解映射通道）
+    func uninstall() {
+        window?.orderOut(nil)
+        window = nil
+        reader.detach()
+        model.clear(state: "已卸载")
+        hasFrame = false
+    }
+
+    /// 最近一次成功读到的碰撞观测（nil = 无可靠观测）。
+    ///
+    /// 为什么缓存在这里而不是让 DriveState 直接读共享内存：
+    ///   读通道是浮层的职责（seq 撕裂保护、过期判定都在 `refresh` 里），
+    ///   DriveState 只消费**已判活**的结果。两条独立的读路径会产生两种
+    ///   「新鲜度」判断，是典型的静默不一致来源。
+    private(set) var collisionObservation: Bool? = nil
+
+    /// 主线程 tick 调用：拉取最新 ESP 数据并驱动 Canvas 重绘。
+    ///
+    /// 【为什么不在后台线程读】
+    /// 共享内存读是纯内存拷贝（≤20KB），纳秒级。开后台线程只会引入一次
+    /// 跨线程投递 + 一份双缓冲 + 一套生命周期，收益为零。见 `EspChannelReader`
+    /// 类注释里的完整理由。
+    ///
+    /// 【为什么自己限频而不是靠 Timer】
+    /// 主循环 tick 的频率会随模式变化（引擎模式 15Hz / 本地 30Hz），
+    /// 用 tick 内的时间闸门比再挂一个 Timer 更简单，也不会与主循环失同步。
+    func refresh(now: Double) {
+        // 注意这里**没有** `guard let win = window else { return }`：
+        // 窗口没装（开关没开 / 引擎进程）时也要走到下面把 collisionObservation
+        // 归零 —— 否则一次读数会永久留在 DriveState 里，让 RL 一直信一个
+        // 早就不存在的观测。win 只在真正触碰窗口的地方解包。
+        guard isInstalled else {
+            collisionObservation = nil
+            return
+        }
+        let win = window!
+        // 限频：按 `AURORA_ESP_REFRESH_HZ` 换算最小间隔
+        let minGap = AuroraFlags.espRefreshHz > 0 ? 1.0 / AuroraFlags.espRefreshHz : 0
+        guard now - lastRefresh >= minGap else { return }
+        lastRefresh = now
+
+        // 通道重连（写端可能比 UI 晚起来）
+        guard reader.attachIfNeeded(now: now) else {
+            // 没通道：如果之前有过数据，清掉 —— 否则游戏退出后会留一屏残框
+            if hasFrame {
+                model.clear(state: "通道断开")
+                hasFrame = false
+            }
+            collisionObservation = nil
+            return
+        }
+
+        guard let frame = reader.readFrame(now: now) else {
+            if !reader.isOpen {
+                if hasFrame { model.clear(state: "通道断开") }
+                hasFrame = false
+                collisionObservation = nil
+                return
+            }
+            // 读失败（撕裂/版本失配）：保持上一帧，不闪。
+            // 唯一的例外是长时间读不到 —— 由下面的新鲜度检查兜底。
+            if hasFrame, now - lastFrameAt > AuroraFlags.espStaleSeconds {
+                model.clear(state: "数据过期")
+                hasFrame = false
+            }
+            // 读失败时观测必须作废：留着上一帧的 hit 会让同一帧被重复罚分
+            if !hasFrame { collisionObservation = nil }
+            return
+        }
+
+        lastFrameAt = now
+        hasFrame = true
+        let connection = frame.isReflectionReady ? "反射就绪" : "已连接(反射未就绪)"
+        model.update(entities: frame.entities, state: frame.heartbeatStale ? "数据过期" : connection)
+        // 碰撞三态直接透传给 RL；unknown 会变成 nil 让 RL 回落到速度骤降推断
+        collisionObservation = frame.collisionObservation
+
+        // 窗口几何漂移校正（分辨率变化 / 显示器热插拔 / 全屏切换后）
+        // 为什么每帧都查：`frame` 比较是 O(1)，而漏检的后果是「框整体偏半屏」，
+        // 那种错误用户只会描述成"框位置全错了"，排查成本极高。
+        let display = CGDisplayBounds(CGMainDisplayID())
+        if win.frame != display { win.setFrame(display, display: false) }
+
+        // 窗口被系统移出（Space 切换 / 被其他 app 强占层级）时补回
+        if !win.isVisible { win.orderFrontRegardless() }
+    }
+}
