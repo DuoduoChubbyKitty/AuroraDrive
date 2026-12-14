@@ -206,3 +206,27 @@ models/.v3build_*/
 # 在线训练派生产物：由 tools/v3_exp/export_state_token_model.py 从 checkpoint 重新生成，不入库（避免 46MB 二进制膨胀仓库）
 models/v3_state_token.mlpackage/
 models/v3_state_token.mlmodelc/
+
+# ===== 2026-12-13 仓库清理：回滚备份 / 本地工作区 / 构建产物 =====
+# 依据 Anomaly/AGENTS.md「禁止生成回滚副本」：不得保留 .bak、带时间戳的副本。
+# 旧规则只覆盖 *.bak-* 与 *.bak_*，漏掉裸 .bak 与 .backups/ 目录（后者曾跟踪 19.5MB 的 yolo26s.pt）。
+*.bak
+.backups/
+# 本地 fixture 与临时工作区（主仓库此前完全没有 .local/ 规则，3.5G 裸奔）
+.local/
+.review-out/
+.upstream-fetch/
+# 二进制源码备份目录（src_backup_cuda_20261115 等）
+src_backup_*/
+# AuroraDrive.app 构建产物（原规则只写了 AuroraDriveUI.app/，改名后失效）
+AuroraDrive.app/
+
+# 2026-12-14：Anomaly 是独立 git 仓库（7.5G），不得作为主仓库内容提交
+/Anomaly/
+# 主可执行文件构建产物
+/AuroraDrive
+# 编译产物（保留源码与文档，忽略二进制）
+/esp_tool/esp_read
+/esp_tool/esp_publish
+/Probe/*.dylib
+/Probe/esp_test_writer
