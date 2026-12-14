@@ -947,8 +947,10 @@ func runMapSelfTest() -> Int {
     //    那会变成另一种"假绿"）。`ensureLoadedSyncLegacy()` 幂等，这里显式调用。
     MapDatabase.ensureLoadedSyncLegacy()
     let cbg = MapDatabase.countByGroup
-    let cbgExpect: [String: Int] = ["explore": 450, "resource": 1045, "travel": 28,
-                                    "monster": 254, "shop": 0, "service": 0, "landmark": 0]
+    // ⚠️ 2026-11-25：1777 点时代 → MaaNTE-Map 最新权威库（2860 点 / 57 类）。
+    //   service 0 → 97 是新增「城市事件」(city-crime) 归入 service 的真实数据。
+    let cbgExpect: [String: Int] = ["explore": 472, "resource": 1925, "travel": 37,
+                                    "monster": 329, "shop": 0, "service": 97, "landmark": 0]
     // 判据用 `?? 0`：`countByGroup` 是**纯派生量** —— 只统计实际出现过的组，
     // 没有点位的组**缺席而非置 0**。这是刻意的：它不依赖任何外部组清单，
     // 因此**结构上不可能与数据源分家**（若为凑齐 7 个键去读组清单，
@@ -957,10 +959,10 @@ func runMapSelfTest() -> Int {
     let cbgTotal = cbg.values.reduce(0, +)
     let withGroup = MapDatabase.markers.filter { $0.group != nil }.count
     r.check("标记按组统计与 map_categories.json 一致",
-            !MapDatabase.markers.isEmpty && cbgBad.isEmpty && cbgTotal == 1777,
-            "合计 \(cbgTotal)（期望 1777），点位 \(MapDatabase.markers.count)"
+            !MapDatabase.markers.isEmpty && cbgBad.isEmpty && cbgTotal == 2860,
+            "合计 \(cbgTotal)（期望 2860），点位 \(MapDatabase.markers.count)"
             + (cbgBad.isEmpty ? "" : "；不符 \(cbgBad)"))
-    r.check("标记点位全部有组（内嵌 group 非空）", withGroup == 1777,
+    r.check("标记点位全部有组（内嵌 group 非空）", withGroup == 2860,
             "有组 \(withGroup)/\(MapDatabase.markers.count)")
 
     // ── 视口剔除正确性：全图视野必须包含所有折线 ──

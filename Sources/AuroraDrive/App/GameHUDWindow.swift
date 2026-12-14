@@ -19,6 +19,7 @@
 // ============================================================================
 
 import AppKit
+import AuroraNextUI
 
 /// 帧率 HUD 浮层（游戏画面上方）
 @MainActor
@@ -94,8 +95,8 @@ final class GameHUDWindow {
         label = tf
 
         // 2Hz 刷新（HUD 数字不需要更快；低刷新也顺带减少自身唤醒）
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+        let t = Timer(fire: NXClock.nextBoundary(0.5), interval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
         }
         RunLoop.main.add(t, forMode: .common)
         updateTimer = t
@@ -118,6 +119,7 @@ final class GameHUDWindow {
         let a = v.assist >= 0 ? String(format: "%5.1f", v.assist) : "  -- "
         let g = v.game >= 0 ? String(format: "%5.1f", v.game) : "  -- "
         // 两行结构完全一致 → 天然左对齐
-        label.stringValue = "辅助帧率 \(a)\n游戏帧率 \(g)"
+        let text = "辅助帧率 \(a)\n游戏帧率 \(g)"
+        if label.stringValue != text { label.stringValue = text }
     }
 }

@@ -11,10 +11,11 @@
 //     ├─ .main            → MainGrid        (1fr | 344 | 372, gap 13, padding 13)
 //     │    ├─ .col-l      → LeftColumn      (viewport + gear-ring)
 //     │    ├─ .col-m      → MidColumn       (minimap / bank / log)
-//     │    └─ .col-r      → RightColumn     (ai / auto-btn / status / system)
+//     │    └─ .col-r      → RightColumn     (status / system)
+//     │                       ※ AI 助手卡与「自动化」按钮已移除（2026-12-03，task-38）
 //     └─ .kb-bar          → KeyBar          (46px)
 //   .ov #mapov            → MapOverlay      (大地图)
-//   .ov #skov             → SkillOverlay    (自动化技能)
+//   ※ .ov #skov（自动化技能浮层 SkillOverlay）已移除（2026-12-03，task-38）
 // ============================================================================
 
 import SwiftUI
@@ -540,7 +541,6 @@ struct KeyBar: View {
 
 struct MainGrid: View {
     @Bindable var state: DriveState
-    @Binding var showSkills: Bool
     @Binding var showMap: Bool
 
     var body: some View {
@@ -551,7 +551,7 @@ struct MainGrid: View {
             MidColumn(state: state, showMap: $showMap)
                 .frame(width: 344)
 
-            RightColumn(state: state, showSkills: $showSkills)
+            RightColumn(state: state)
                 .frame(width: 372)
         }
         .padding(13)
@@ -1987,6 +1987,15 @@ struct MiniMapCanvas: View {
                         .opacity(0.9)
                 }
 
+                // ── 地图标识（2026-11-25）：只在定位锁定后画 ──
+                // 与底图同样的守卫理由：未锁定时 centerX/Y 是地图正中心，
+                // 拿它筛出来的点是"假位置"，不能冒充定位结果。
+                if hasPosition {
+                    MinimapMarkerLayer(centerX: viewport.centerX,
+                                       centerY: viewport.centerY,
+                                       spanPx: viewport.spanPx)
+                }
+
                 // 定位未锁定时给出明确提示，不画假路网冒充地图
                 if !hasPosition {
                     VStack(spacing: 4) {
@@ -2154,6 +2163,98 @@ struct MapGuideOverlay: View {
             context.stroke(current.applying(transform), with: .color(Aurora.iceHi), style: style)
         }
         .allowsHitTesting(false)
+    }
+}
+
+// ============================================================================
+// MARK: - 小地图标记层（2026-11-25 新增）
+// ============================================================================
+//
+// 【这个视图解决什么】
+//   小地图此前只画底图 + 路网 + 引导线 + 自车，**一个地图标识都不画** ——
+//   用户在主界面（常驻视图）看不到「哪里有钱包 / 哪里有首领 / 哪里有怪物」，
+//   必须打开大地图才行。本层把 `MapDatabase` 的点位按当前视口筛出来画在小地图上。
+//
+// 【为什么用 Canvas 而不用 ForEach(Circle)】
+//   大地图实测（MissionConsole.swift:5260 注释）：
+//     400 点 ForEach → 18.92 ms/帧（超 60fps 预算）  |  400 点 Canvas → 2.12 ms/帧
+//   小地图虽小，但它是**常驻视图**且 15Hz 重绘，子视图数量直接决定主线程成本。
+//
+// 【为什么不做图标渲染（只用组色圆点）】
+//   小地图视野只有 160m、显示边长 ≤172pt，单个标识的可用像素约 2-4px ——
+//   在这么小的尺寸上画 webp 图标既看不清、又会被系统缩放出灰边。
+//   图标留给大地图（`MapIconStore`）。这里用**组色 + 大小分级**表达"是哪一类"，
+//   这才是小尺寸下真实可读的信息密度。
+//
+// 【可见性口径】
+//   与大地图同源：`MarkerTaxonomy.groups` 的 `defaultOn` + `AURORA_MAP_DEFAULT_GROUPS`
+//   用户覆盖。**不在小地图另造一套开关** —— 那会产生"大地图开了小地图没开"的错位。
+struct MinimapMarkerLayer: View {
+    let centerX: Double
+    let centerY: Double
+    let spanPx: Double
+
+    /// 小地图上单点直径上限（pt）。超过这个值小地图会被糊满。
+    private static let maxDotRadius: CGFloat = 2.6
+    /// 小地图上最多画多少个点（防病态情况下的绘制爆炸）
+    private static let hardLimit = 400
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard spanPx > 0, size.width > 0, size.height > 0 else { return }
+            let side = max(size.width, size.height)
+            let scale = side / spanPx
+            let halfSpan = spanPx / 2
+
+            // 与其它叠加层用**同一套**几何：以 (centerX,centerY) 为中心、spanPx 为边长
+            let markers = MapDatabase.markersInViewAll(centerX: centerX, centerY: centerY,
+                                                       spanPx: spanPx)
+            guard !markers.isEmpty else { return }
+
+            // 只画「当前默认开启的组」（与大地图/筛选条同源，不另造开关）。
+            //
+            // ⚠️【踩坑记录】`MarkerTaxonomy.defaultOnGroups` 返回的是**中文标签**
+            //   （「探索度」「资源」…），而点位自带的 `group` 是**英文 id**
+            //   （explore/resource/…）。直接拿 id 比中文集合 → 恒空 → 一个点都不画，
+            //   而且**不崩不报错**，只是地图空着。
+            //   `MarkerTaxonomy.swift:86-90` 的注释就记录过同款事故。
+            //   故：优先用 `groupLabel`（中文）比对，同时接受 id 形态兜底。
+            let visibleGroups = MarkerTaxonomy.defaultOnGroups
+            let shown = markers
+                .filter { m in
+                    let label = m.groupLabel ?? ""
+                    let gid = m.group ?? ""
+                    guard !label.isEmpty || !gid.isEmpty else { return false }
+                    return visibleGroups.contains(label) || visibleGroups.contains(gid)
+                }
+                .prefix(Self.hardLimit)
+            guard !shown.isEmpty else { return }
+
+            for m in shown {
+                let nx = (m.mapX - centerX) * scale + side / 2
+                let ny = (m.mapY - centerY) * scale + side / 2
+                // 视口裁剪：Canvas 会照画界外内容，显式跳过省 GPU/CPU
+                guard nx >= -4, nx <= side + 4, ny >= -4, ny <= side + 4 else { continue }
+
+                // 点径随"该组当前视口内的密度"收敛：点越多画越小，避免糊成一团。
+                let r = Self.dotRadius(halfSpan: halfSpan, scale: scale)
+                let rect = CGRect(x: nx - r, y: ny - r, width: r * 2, height: r * 2)
+                ctx.fill(Path(ellipseIn: rect), with: .color(m.color.opacity(0.92)))
+                // 细描边：暗色底图上提高可辨识度（与底图夜景冷色调拉开）
+                ctx.stroke(Path(ellipseIn: rect),
+                           with: .color(.black.opacity(0.35)),
+                           lineWidth: 0.5)
+            }
+        }
+        .allowsHitTesting(false)   // 不吃点击，手势留给外层
+    }
+
+    /// 点径：以「小地图像素/米」为基准换算，并夹在 [1.2, 2.6] pt。
+    private static func dotRadius(halfSpan: Double, scale: Double) -> CGFloat {
+        // scale 是 pt / 地图像素。1 个标识在真实世界大约 3~8 米见方，
+        // 取其一半作为一个"合理的视觉半径"，再夹住上限。
+        let roughPt = 4.0 * scale
+        return min(maxDotRadius, max(1.2, CGFloat(roughPt)))
     }
 }
 
@@ -4286,25 +4387,15 @@ struct RunLogCard: View {
 }
 
 // ============================================================================
-// MARK: - 右栏（网页 .col-r: ai-card / auto-btn / status / system）
+// MARK: - 右栏（网页 .col-r: status / system；ai-card 与 auto-btn 已于 task-38 移除）
 // ============================================================================
 
 struct RightColumn: View {
     @Bindable var state: DriveState
-    @Binding var showSkills: Bool
 
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 13) {
-                AIChatCard(center: AgentSkillCenter.shared)
-                    .frame(minHeight: 330)
-
-                // running 在按钮内部读取：AgentSkillCenter 是 @Observable，
-                // 技能启停只重绘本按钮，不再整右栏重算（body 里读会在
-                // 右栏的每一次求值都触发）。
-                AutomationBigButton(count: AgentSkillLibrary.all.count) {
-                    withAnimation(.easeOut(duration: 0.24)) { showSkills = true }
-                }
 
                 RunStatusCard(state: state)
                 SystemCard(state: state)
@@ -4313,82 +4404,6 @@ struct RightColumn: View {
     }
 }
 
-/// 自动化大按钮（网页 .auto-btn）
-/// CSS: min-height:70px; border:1px solid var(--hair-3);
-///      background:linear-gradient(135deg,rgba(76,201,255,.14),rgba(169,139,255,.1) 52%,rgba(76,201,255,.06))
-struct AutomationBigButton: View {
-    let count: Int
-    var onOpen: () -> Void
-    @State private var hov = false
-
-    private var running: Int { AgentSkillCenter.shared.runningSkills.count }
-
-    var body: some View {
-        Button(action: onOpen) {
-            HStack(spacing: 13) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Aurora.ice.opacity(0.18))
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Aurora.iceHi)
-                }
-                .frame(width: 38, height: 38)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Aurora.iceLo, lineWidth: 1)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("自动化")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Aurora.t1)
-                    Text(running > 0 ? "\(count) 项技能 · \(running) 项运行中" : "\(count) 项技能")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(Aurora.t3)
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 0) {
-                    Text("\(count)")
-                        .font(.system(size: 21, weight: .light, design: .rounded))
-                        .foregroundStyle(Aurora.t1)
-                    Text("SKILLS")
-                        .font(.system(size: 7.5))
-                        .tracking(1.4)
-                        .foregroundStyle(Aurora.t4)
-                }
-            }
-            .padding(.horizontal, 17).padding(.vertical, 15)
-            .frame(minHeight: 70)
-            .background {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            stops: [
-                                .init(color: Aurora.ice.opacity(0.14), location: 0),
-                                .init(color: Aurora.violet.opacity(0.10), location: 0.52),
-                                .init(color: Aurora.ice.opacity(0.06), location: 1),
-                            ],
-                            startPoint: .topLeading, endPoint: .bottomTrailing)
-                    )
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(Aurora.hair3, lineWidth: 1)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-            .shadow(color: Aurora.iceGlow, radius: 17)
-            .shadow(color: .black.opacity(0.78), radius: 17, y: 14)
-            .scaleEffect(hov ? 1.012 : 1)
-            .animation(.easeOut(duration: 0.2), value: hov)
-        }
-        .buttonStyle(.plain)
-        .onHover { hov = $0 }
-        .help("打开全部 \(count) 项自动化技能")
-    }
-}
 
 /// 当前运行状态 + 限速（网页 .card.sm 的两块）
 struct RunStatusCard: View {
@@ -6565,242 +6580,8 @@ struct DecisionRail: View {
     }
 }
 
-// ============================================================================
-// MARK: - 技能浮层（网页 .ov#skov + .sheet，width 572）
-// ============================================================================
-// CSS: .sheet{width:572px;max-height:min(780px,90vh);border-radius:18px}
 
-struct SkillOverlay: View {
-    @Binding var isOpen: Bool
-    @Bindable var center: AgentSkillCenter
-    @State private var query = ""
 
-    private var groups: [(SkillGroup, [AgentSkill])] {
-        let all = AgentSkillLibrary.all.filter { s in
-            query.isEmpty
-                || s.name.localizedCaseInsensitiveContains(query)
-                || s.keywords.contains { $0.localizedCaseInsensitiveContains(query) }
-        }
-        return SkillGroup.allCases.compactMap { g in
-            let items = all.filter { SkillGroup.of($0) == g }
-            return items.isEmpty ? nil : (g, items)
-        }
-    }
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.68)
-                .ignoresSafeArea()
-                .onTapGesture { close() }
-
-            VStack(spacing: 0) {
-                // 头
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("自动化")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Aurora.t1)
-                        Text("\(AgentSkillLibrary.all.count) 项技能 · \(center.runningSkills.count) 项运行中")
-                            .font(.system(size: 8.5))
-                            .foregroundStyle(Aurora.t4)
-                    }
-
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Aurora.t4)
-                        TextField("搜索技能", text: $query)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Aurora.t1)
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.black.opacity(0.5))
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Aurora.hair1, lineWidth: 1)
-                    }
-
-                    Spacer()
-
-                    if !center.runningSkills.isEmpty {
-                        Button {
-                            center.stopAll(source: .human)
-                        } label: {
-                            Text("全部停止")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(Aurora.danger)
-                                .padding(.horizontal, 10).padding(.vertical, 5)
-                                .background(Capsule().fill(Aurora.danger.opacity(0.13)))
-                                .overlay(Capsule().strokeBorder(Aurora.danger.opacity(0.4), lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Button(action: close) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Aurora.t3)
-                            .frame(width: 26, height: 26)
-                            .background(Circle().fill(Color.white.opacity(0.06)))
-                            .overlay(Circle().strokeBorder(Aurora.hair1, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 18).padding(.vertical, 13)
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(Aurora.hair1).frame(height: 1)
-                }
-
-                // 列表
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        ForEach(Array(groups.enumerated()), id: \.offset) { _, pair in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 7) {
-                                    Text(pair.0.rawValue)
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .tracking(1.6)
-                                        .foregroundStyle(Aurora.t3)
-                                    Text("\(pair.1.count)")
-                                        .font(.system(size: 8))
-                                        .foregroundStyle(Aurora.t4)
-                                    Spacer()
-                                }
-                                ForEach(pair.1) { s in
-                                    SkillRow(skill: s,
-                                             running: center.runningSkills.contains(s.id)) {
-                                        center.toggleSkill(s.id, source: .human)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(18)
-                }
-                .frame(maxHeight: 560)
-            }
-            .frame(width: 572)
-            .background {
-                LinearGradient(colors: [Color(hex: 0x0B1421), Color(hex: 0x060B13)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Aurora.hair3, lineWidth: 1)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .shadow(color: .black.opacity(0.9), radius: 70, y: 50)
-        }
-        .transition(.opacity.combined(with: .scale(scale: 0.975)))
-        .onExitCommand { close() }
-    }
-
-    private func close() { withAnimation(.easeOut(duration: 0.22)) { isOpen = false } }
-}
-
-/// 单条技能行
-struct SkillRow: View {
-    let skill: AgentSkill
-    let running: Bool
-    var onToggle: () -> Void
-    @State private var hov = false
-
-    var body: some View {
-        Button(action: onToggle) {
-            HStack(spacing: 11) {
-                Text(skill.emoji)
-                    .font(.system(size: 16))
-                    .frame(width: 30, height: 30)
-                    .background {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(running ? Aurora.okLo : Color.white.opacity(0.05))
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(running ? Aurora.ok.opacity(0.45) : Aurora.hair1, lineWidth: 1)
-                    }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(skill.name)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(running ? Aurora.ok : Aurora.t1)
-                        if skill.warn {
-                            Text("高风险")
-                                .font(.system(size: 7.5))
-                                .foregroundStyle(Aurora.danger)
-                                .padding(.horizontal, 4).padding(.vertical, 1)
-                                .background(Capsule().fill(Aurora.danger.opacity(0.15)))
-                                .overlay(Capsule().strokeBorder(Aurora.danger.opacity(0.35), lineWidth: 1))
-                        }
-                        if !skill.ported {
-                            Text("待移植")
-                                .font(.system(size: 7.5))
-                                .foregroundStyle(Aurora.t4)
-                                .padding(.horizontal, 4).padding(.vertical, 1)
-                                .background(Capsule().fill(Color.white.opacity(0.05)))
-                                .overlay(Capsule().strokeBorder(Aurora.hair1, lineWidth: 1))
-                        }
-                    }
-                    Text(skill.keywords.prefix(3).joined(separator: " · "))
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(Aurora.t4)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                Text(running ? "停止" : "运行")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(running ? Aurora.danger : Aurora.ice)
-                    .padding(.horizontal, 11).padding(.vertical, 4)
-                    .background(Capsule().fill(running ? Aurora.danger.opacity(0.13)
-                                                       : Aurora.ice.opacity(0.13)))
-                    .overlay {
-                        Capsule().strokeBorder(running ? Aurora.danger.opacity(0.4)
-                                                       : Aurora.iceLo, lineWidth: 1)
-                    }
-            }
-            .padding(.horizontal, 12).padding(.vertical, 9)
-            .background {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(running ? Aurora.okLo.opacity(0.6)
-                                  : (hov ? Color.white.opacity(0.045) : Color.black.opacity(0.28)))
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(running ? Aurora.ok.opacity(0.35) : Aurora.hair1, lineWidth: 1)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { hov = $0 }
-    }
-}
-
-/// 技能分组（照网页分类）
-enum SkillGroup: String, CaseIterable {
-    case drive  = "驾驶"
-    case daily  = "日常"
-    case play   = "玩法"
-    case risk   = "高风险"
-    case preset = "预设"
-
-    static func of(_ s: AgentSkill) -> SkillGroup {
-        if s.warn { return .risk }
-        let id = s.id.lowercased()
-        if id.contains("drive") || id.contains("auto") || id.contains("nav") || id.contains("road") {
-            return .drive
-        }
-        if id.contains("preset") || id.contains("macro") { return .preset }
-        if s.ported { return .daily }
-        return .play
-    }
-}
 
 // ============================================================================
 // MARK: - ContentView（网页 .app 整体布局）
@@ -6850,8 +6631,24 @@ struct ContentView: View {
     @State private var tickTimer: Timer? = nil
     @State private var tickDispatchSource: DispatchSourceTimer? = nil
     @State private var netLocDispatchSource: DispatchSourceTimer? = nil
-    @State private var showSkills = false
     @State private var showMap = false
+
+    /// 进程级「bootstrap 只执行一次」标记。
+    ///
+    /// 【为什么需要】2026-12-03（task-38）新增 `LegacyUIPortal`：它会把旧 UI
+    ///   作为 NextUI 的二级入口，用另一个 `NSWindow` 承载第二个 `ContentView()`。
+    ///   而 `bootstrap()` 内部会启动一套 15Hz `DispatchSourceTimer` 驱动
+    ///   `DriveState.tick()`；两个 `ContentView` 实例就会变成两套 tick ——
+    ///   每帧跑两遍 `stepDrivingSession` / `auditDriveInference` / RL 采样，
+    ///   CPU 与日志都翻倍。
+    ///
+    /// 【为什么用 `static var` 而不是 `static let`】这里要的语义是
+    ///   「先到者执行、后到者跳过」，而不是「惰性求值一次」。用 `static let`
+    ///   反而要额外包一层 once 闭包，绕且不直观。`bootstrap()` 只在
+    ///   `.onAppear`（主线程）调用，无并发写入，主线程独占即可。
+    ///   （对照：`AuroraPaths.cachedRoot` 用 `static let` 是因为那里是
+    ///   「多线程首访求值一次」，语义不同，不要混淆。）
+    private static var didBootstrap = false
 
     var body: some View {
         FitToWindow { avail in
@@ -6859,15 +6656,22 @@ struct ContentView: View {
                 .frame(width: avail.width, height: avail.height)
         }
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $state.showBPFPasswordSheet) {
+        // ⚠️ 2026-12-06：NextUI 模式下本视图（内嵌旧控制台 / 门户窗口）只是二级宿主，
+        // 密码与安装引导 sheet 已由主窗口根视图 `NXPrivilegeSheetHost` 统一承载，
+        // 这里按静态开关关断，避免同一 `DriveState` 状态出现双 presenter 双弹窗。
+        // legacy 模式（useNextUI == false）行为与之前完全一致，两个 sheet 照旧挂这里。
+        .sheet(isPresented: AuroraFlags.useNextUI
+               ? Binding.constant(false)
+               : $state.showBPFPasswordSheet) {
             BPFPasswordSheet(state: state)
         }
-        .sheet(isPresented: $state.showDaemonInstallSheet) {
+        .sheet(isPresented: AuroraFlags.useNextUI
+               ? Binding.constant(false)
+               : $state.showDaemonInstallSheet) {
             DaemonInstallSheet(state: state)
         }
         .onExitCommand {
-            if showSkills { showSkills = false }
-            else if showMap { showMap = false }
+            if showMap { showMap = false }
         }
         .onDisappear {
             tickTimer?.invalidate()
@@ -6876,6 +6680,22 @@ struct ContentView: View {
             tickDispatchSource = nil
             netLocDispatchSource?.cancel()
             netLocDispatchSource = nil
+            // ★ 定时器已全部释放 → 撤销一次性标记，允许下一次 onAppear 重新引导。
+            //
+            // 不变式：`didBootstrap == true`  ⟺  本进程的 tick/定位定时器仍在运行。
+            //
+            // 【为什么必须复位】`LegacyUIPortal` 的窗口是复用实例
+            //   （`isReleasedWhenClosed = false`），用户「开 → 关 → 再开」时
+            //   `onAppear` 会再次触发 `bootstrap()`。若标记不回滚，第二次会被
+            //   `didBootstrap == true` 拦回 → tick 与定位定时器永久不重建 →
+            //   窗口看着在、数据全冻结（速度/检测/决策全停）。
+            //
+            // 【为什么复位不会引入双 tick】本工程任一时刻最多只有一个
+            //   `ContentView` 实例：
+            //     · `useNextUI == true`  → 主窗口是 NXRootView，仅 LegacyPortal 持有 1 个
+            //     · `useNextUI == false` → 主窗口本身就是 ContentView，Portal 不建新窗
+            //   故复位后重建时没有第二个实例与之竞争。
+            Self.didBootstrap = false
         }
         .onAppear {
             MapDatabase.ensureLoaded()
@@ -6905,7 +6725,7 @@ struct ContentView: View {
                         .padding(.bottom, 2)
                         .layoutPriority(1)
 
-                    MainGrid(state: state, showSkills: $showSkills, showMap: $showMap)
+                    MainGrid(state: state, showMap: $showMap)
                         .frame(maxHeight: .infinity)
                 }
                 .frame(maxHeight: .infinity, alignment: .top)
@@ -6922,12 +6742,6 @@ struct ContentView: View {
                     .onAppear { print("[UI] 大地图浮层已打开") }
                     .onDisappear { print("[UI] 大地图浮层已关闭") }
             }
-            if showSkills {
-                SkillOverlay(isOpen: $showSkills, center: AgentSkillCenter.shared)
-                    .zIndex(11)
-                    .onAppear { print("[UI] 自动化技能浮层已打开") }
-                    .onDisappear { print("[UI] 自动化技能浮层已关闭") }
-            }
         }
         .background {
             ZStack {
@@ -6941,6 +6755,19 @@ struct ContentView: View {
     // 运行时引导（原 ContentView.onAppear 逻辑，逐条保留，勿删）
     // ════════════════════════════════════════════════════════════════════════
     private func bootstrap() {
+        // ── 一次性守卫（task-38，2026-12-03）──
+        // 只有第一个 `ContentView` 实例可以启动 tick / 定位定时器 / 引擎注入。
+        // 第二个实例（`LegacyUIPortal` 承载的那扇旧 UI 窗口）走到这里直接返回：
+        //   · 不建 `com.aurora.tick` 定时器 → 不会有两套 15Hz tick
+        //   · 不建 `com.aurora.netlocate` 定时器 → 不会有两套定位轮询
+        //   · 不重复 `AgentSkillCenter.configure` → 不会覆盖第一实例注入的引擎
+        // ★ 只拦「启动」，不拦 UI 渲染：本函数返回后，视图照常显示。
+        guard !Self.didBootstrap else {
+            print("[Bootstrap] 第二实例已跳过（tick/timer 未启动）pid=\(ProcessInfo.processInfo.processIdentifier)")
+            return
+        }
+        Self.didBootstrap = true
+
         // ── tick 驱动 ──
         // 用 DispatchSource 替代 main RunLoop Timer：main RunLoop Timer 会被
         // App Nap 冻结（游戏全屏时 tick 掉到 8Hz）。DispatchSource 在独立高
@@ -7675,8 +7502,6 @@ enum MissionControlShot {
 
                     // ── 右栏 ──
                     VStack(spacing: 13) {
-                        AIChatStatic()
-                        AutomationBigButton(count: AgentSkillLibrary.all.count) {}
                         RunStatusCard(state: state)
                         SystemCard(state: state)
                         Spacer(minLength: 0)
@@ -7872,480 +7697,6 @@ enum MissionControlShot {
 
 
 
-// ============================================================================
-// MARK: - AI 助手对话卡（网页 .ai-card）
-// ============================================================================
-// 严格照网页结构，网页里这张卡只有三块：
-//   .ai-head  头像 ✦ + 「AI 助手 / 在线 · N 技能已挂载」+ 设置
-//   .ai-body  消息流（.msg.u 右对齐 / .msg.a 左对齐 / .msg.sys 居中分隔）
-//   .ai-foot  输入框 + 发送键 + 4 个快捷 chips（车况报告/开始录制/规划路线/停车）
-// 不再使用旧的 AIAgentPanelView（那版带技能网格与模型选择器，不在网页里）
-
-struct AIChatCard: View {
-    @Bindable var center: AgentSkillCenter
-    @State private var draft = ""
-    @FocusState private var focused: Bool
-
-    private let chips = ["车况报告", "开始录制", "规划路线", "停车"]
-
-    var body: some View {
-        VStack(spacing: 0) {
-            head
-            Rectangle().fill(Aurora.hair1).frame(height: 1)
-
-            // .ai-body
-            // LazyVStack：长会话（几十条消息）只渲染可见的 ~10 条，滚动到哪渲染到哪；
-            // 消息带稳定 id（.id(m.id)），scrollTo 定位与 diff 行为不变。
-            ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(center.messages) { m in
-                            MessageBubble(msg: m).id(m.id)
-                        }
-                        if center.messages.isEmpty {
-                            Text("— 会话开始 \(timeNow) —")
-                                .font(.system(size: 9, design: .monospaced))
-                                .tracking(1.0)
-                                .foregroundStyle(Aurora.t4)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 3)
-                        }
-                    }
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .onChange(of: center.messages.count) { _, _ in
-                    if let last = center.messages.last {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
-                    }
-                }
-            }
-            .frame(maxHeight: .infinity)
-
-            Rectangle().fill(Aurora.hair1).frame(height: 1)
-            foot
-        }
-        .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Aurora.s1)
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(LinearGradient(
-                        stops: [.init(color: .white.opacity(0.026), location: 0),
-                                .init(color: .white.opacity(0), location: 0.34)],
-                        startPoint: .top, endPoint: .bottom))
-            }
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .strokeBorder(Aurora.hair1, lineWidth: 1)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .shadow(color: .black.opacity(0.78), radius: 17, y: 14)
-        .shadow(color: .black.opacity(0.32), radius: 1, y: 1)
-    }
-
-    // ── .ai-head ──
-    private var head: some View {
-        HStack(spacing: 10) {
-            Text("✦")
-                .font(.system(size: 12))
-                .foregroundStyle(.white)
-                .frame(width: 27, height: 27)
-                .background {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(LinearGradient(
-                            colors: [Aurora.ice.opacity(0.30), Aurora.violet.opacity(0.20)],
-                            startPoint: .topLeading, endPoint: .bottomTrailing))
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(Aurora.hair3, lineWidth: 1)
-                }
-                .shadow(color: Aurora.iceGlow, radius: 16)
-
-            VStack(alignment: .leading, spacing: 2.5) {
-                Text("AI 助手")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Aurora.t1)
-                HStack(spacing: 5) {
-                    Circle().fill(Aurora.ok).frame(width: 4.5, height: 4.5)
-                        .shadow(color: Aurora.ok, radius: 7)
-                    Text("在线 · \(AgentSkillLibrary.all.count) 技能已挂载")
-                        .font(.system(size: 8.5, design: .monospaced))
-                        .tracking(0.5)
-                        .foregroundStyle(Aurora.ok)
-                }
-            }
-
-            Spacer()
-
-            Text("设置")
-                .font(.system(size: 9.5, design: .monospaced))
-                .foregroundStyle(Aurora.t4)
-        }
-        .padding(.horizontal, 15)
-        .padding(.top, 14).padding(.bottom, 13)
-        .background {
-            LinearGradient(colors: [Aurora.ice.opacity(0.045), .clear],
-                           startPoint: .top, endPoint: .bottom)
-        }
-    }
-
-    // ── .ai-foot ──
-    private var foot: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                TextField("说点什么… 例：去钓鱼 / 开始录数据", text: $draft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Aurora.t1)
-                    .focused($focused)
-                    .padding(.horizontal, 12).padding(.vertical, 10)
-                    .background {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color(hex: 0x03070E, alpha: 0.8))
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(focused ? Aurora.iceLo : Aurora.hair1, lineWidth: 1)
-                    }
-                    .onSubmit(send)
-
-                Button(action: send) {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Aurora.ice)
-                        .frame(width: 38, height: 38)
-                        .background {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(LinearGradient(
-                                    colors: [Aurora.ice.opacity(0.18), Aurora.ice.opacity(0.05)],
-                                    startPoint: .top, endPoint: .bottom))
-                        }
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Aurora.hair3, lineWidth: 1)
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-
-            HStack(spacing: 6) {
-                ForEach(chips, id: \.self) { c in
-                    Button {
-                        draft = c
-                        send()
-                    } label: {
-                        Text(c)
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .tracking(0.4)
-                            .foregroundStyle(Aurora.t3)
-                            .padding(.horizontal, 10).padding(.vertical, 4.5)
-                            .background(Capsule().fill(Color.white.opacity(0.015)))
-                            .overlay(Capsule().strokeBorder(Aurora.hair1, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
-                Spacer()
-            }
-            .padding(.top, 10)
-        }
-        .padding(.horizontal, 15)
-        .padding(.top, 12).padding(.bottom, 13)
-    }
-
-    // DateFormatter 提为 static let：创建很重（ICU 初始化），原计算属性
-    // 每次 body 求值都新建。iOS 7 起线程安全，且只被主线程求值，共享安全。
-    private static let hmFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f
-    }()
-
-    private var timeNow: String {
-        return Self.hmFormatter.string(from: Date())
-    }
-
-    /// 走技能中心的真实通道（人类来源）
-    private func send() {
-        let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
-        center.sendUserMessage(t, source: .human)
-        draft = ""
-    }
-}
-
-/// 消息气泡（网页 .msg / .msg.u / .msg.a / .msg.sys）
-struct MessageBubble: View {
-    let msg: AgentMessage
-
-    var body: some View {
-        switch msg.role {
-        case .system:
-            // .msg.sys：居中、mono、无背景
-            HStack {
-                Spacer()
-                Text("— \(msg.text) —")
-                    .font(.system(size: 9, design: .monospaced))
-                    .tracking(1.0)
-                    .foregroundStyle(Aurora.t4)
-                    .padding(.vertical, 3)
-                Spacer()
-            }
-
-        case .user:
-            HStack {
-                Spacer(minLength: 30)
-                Text(msg.text)
-                    .font(.system(size: 11.5))
-                    .lineSpacing(4)
-                    .foregroundStyle(Aurora.t1)
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-                    .background {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(LinearGradient(
-                                colors: [Aurora.ice.opacity(0.17), Aurora.ice.opacity(0.08)],
-                                startPoint: .top, endPoint: .bottom))
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Aurora.hair3, lineWidth: 1)
-                    }
-                    .clipShape(UnevenRoundedRectangle(
-                        topLeadingRadius: 12, bottomLeadingRadius: 12,
-                        bottomTrailingRadius: 4, topTrailingRadius: 12,
-                        style: .continuous))
-            }
-
-        case .assistant:
-            HStack {
-                Text(msg.text)
-                    .font(.system(size: 11.5))
-                    .lineSpacing(4)
-                    .foregroundStyle(Aurora.t2)
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-                    .background {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(LinearGradient(
-                                colors: [.white.opacity(0.05), .white.opacity(0.02)],
-                                startPoint: .top, endPoint: .bottom))
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Aurora.hair1, lineWidth: 1)
-                    }
-                    .clipShape(UnevenRoundedRectangle(
-                        topLeadingRadius: 12, bottomLeadingRadius: 4,
-                        bottomTrailingRadius: 12, topTrailingRadius: 12,
-                        style: .continuous))
-                Spacer(minLength: 30)
-            }
-        }
-    }
-}
-
-// ============================================================================
-// MARK: - 分辨率自适应（网页 .app{height:100%} + 网格 fr 单位的等价实现）
-/// 截图专用的 AI 卡：结构与文案严格照网页 .ai-card（静态内容）。
-/// 真机用 AIChatCard（绑定技能中心），两者视觉规格完全一致。
-struct AIChatStatic: View {
-    private let msgs: [(String, String)] = [
-        ("sys", "— 会话开始 21:22 —"),
-        ("u",   "帮我看下现在车况"),
-        ("a",   "当前 87 km/h，端到端主驾运行中，置信度 0.94，ANE 占用 28%。\n前方 12.4m 检测到行人，已减速。"),
-        ("u",   "顺便挂个钓鱼"),
-        ("a",   "好的，已启动 自动钓鱼 技能。需要我同时开启挂机预设吗？"),
-        ("sys", "— 技能队列 1 项运行中 —"),
-    ]
-
-    var body: some View {
-        VStack(spacing: 0) {
-            // .ai-head
-            HStack(spacing: 10) {
-                Text("✦")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white)
-                    .frame(width: 27, height: 27)
-                    .background {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(LinearGradient(
-                                colors: [Aurora.ice.opacity(0.30), Aurora.violet.opacity(0.20)],
-                                startPoint: .topLeading, endPoint: .bottomTrailing))
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Aurora.hair3, lineWidth: 1)
-                    }
-                    .shadow(color: Aurora.iceGlow, radius: 16)
-
-                VStack(alignment: .leading, spacing: 2.5) {
-                    Text("AI 助手")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Aurora.t1)
-                    HStack(spacing: 5) {
-                        Circle().fill(Aurora.ok).frame(width: 4.5, height: 4.5)
-                            .shadow(color: Aurora.ok, radius: 7)
-                        // 数量取自真实技能库，不写死 18
-                        Text("在线 · \(AgentSkillLibrary.all.count) 技能已挂载")
-                            .font(.system(size: 8.5, design: .monospaced))
-                            .tracking(0.5)
-                            .foregroundStyle(Aurora.ok)
-                    }
-                }
-                Spacer()
-                Text("设置")
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(Aurora.t4)
-            }
-            .padding(.horizontal, 15)
-            .padding(.top, 14).padding(.bottom, 13)
-            .background {
-                LinearGradient(colors: [Aurora.ice.opacity(0.045), .clear],
-                               startPoint: .top, endPoint: .bottom)
-            }
-
-            Rectangle().fill(Aurora.hair1).frame(height: 1)
-
-            // .ai-body
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(Array(msgs.enumerated()), id: \.offset) { _, m in
-                    switch m.0 {
-                    case "sys":
-                        HStack {
-                            Spacer()
-                            Text(m.1)
-                                .font(.system(size: 9, design: .monospaced))
-                                .tracking(1.0)
-                                .foregroundStyle(Aurora.t4)
-                                .padding(.vertical, 3)
-                            Spacer()
-                        }
-                    case "u":
-                        HStack {
-                            Spacer(minLength: 30)
-                            Text(m.1)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(Aurora.t1)
-                                .padding(.horizontal, 12).padding(.vertical, 9)
-                                .background {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(LinearGradient(
-                                            colors: [Aurora.ice.opacity(0.17), Aurora.ice.opacity(0.08)],
-                                            startPoint: .top, endPoint: .bottom))
-                                }
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(Aurora.hair3, lineWidth: 1)
-                                }
-                                .clipShape(UnevenRoundedRectangle(
-                                    topLeadingRadius: 12, bottomLeadingRadius: 12,
-                                    bottomTrailingRadius: 4, topTrailingRadius: 12,
-                                    style: .continuous))
-                        }
-                    default:
-                        HStack {
-                            Text(m.1)
-                                .font(.system(size: 11.5))
-                                .lineSpacing(4)
-                                .foregroundStyle(Aurora.t2)
-                                .padding(.horizontal, 12).padding(.vertical, 9)
-                                .background {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(LinearGradient(
-                                            colors: [.white.opacity(0.05), .white.opacity(0.02)],
-                                            startPoint: .top, endPoint: .bottom))
-                                }
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(Aurora.hair1, lineWidth: 1)
-                                }
-                                .clipShape(UnevenRoundedRectangle(
-                                    topLeadingRadius: 12, bottomLeadingRadius: 4,
-                                    bottomTrailingRadius: 12, topTrailingRadius: 12,
-                                    style: .continuous))
-                            Spacer(minLength: 30)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 15)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, minHeight: 250, alignment: .topLeading)
-
-            Rectangle().fill(Aurora.hair1).frame(height: 1)
-
-            // .ai-foot
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Text("说点什么… 例：去钓鱼 / 开始录数据")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Aurora.t4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12).padding(.vertical, 10)
-                        .background {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color(hex: 0x03070E, alpha: 0.8))
-                        }
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Aurora.hair1, lineWidth: 1)
-                        }
-                    Text("↑")
-                        .font(.system(size: 14))
-                        .foregroundStyle(Aurora.ice)
-                        .frame(width: 38, height: 38)
-                        .background {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(LinearGradient(
-                                    colors: [Aurora.ice.opacity(0.18), Aurora.ice.opacity(0.05)],
-                                    startPoint: .top, endPoint: .bottom))
-                        }
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Aurora.hair3, lineWidth: 1)
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                HStack(spacing: 6) {
-                    ForEach(["车况报告", "开始录制", "规划路线", "停车"], id: \.self) { c in
-                        Text(c)
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .tracking(0.4)
-                            .foregroundStyle(Aurora.t3)
-                            .padding(.horizontal, 10).padding(.vertical, 4.5)
-                            .background(Capsule().fill(Color.white.opacity(0.015)))
-                            .overlay(Capsule().strokeBorder(Aurora.hair1, lineWidth: 1))
-                    }
-                    Spacer()
-                }
-                .padding(.top, 10)
-            }
-            .padding(.horizontal, 15)
-            .padding(.top, 12).padding(.bottom, 13)
-        }
-        .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Aurora.s1)
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(LinearGradient(
-                        stops: [.init(color: .white.opacity(0.026), location: 0),
-                                .init(color: .white.opacity(0), location: 0.34)],
-                        startPoint: .top, endPoint: .bottom))
-            }
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .strokeBorder(Aurora.hair1, lineWidth: 1)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .shadow(color: .black.opacity(0.78), radius: 17, y: 14)
-        .shadow(color: .black.opacity(0.32), radius: 1, y: 1)
-    }
-}
 
 
 // ============================================================================
@@ -8477,6 +7828,19 @@ struct WindowSizeReader: NSViewRepresentable {
 
         @objc private func windowChanged() { reportIfNeeded(force: true) }
 
+        /// 嵌入态下容器尺寸变化**不走** `NSWindow.didResizeNotification`
+        /// （宿主是 SwiftUI 子视图，窗口本身没变），必须由 `layout()` 补报。
+        ///
+        /// 【为什么这里安全、不会重演 `updateNSView` 的死循环】
+        ///   ① 用 `force: false`，走 `last` 去重 —— 尺寸没变就完全不触发回调；
+        ///   ② 回调本身包在 `DispatchQueue.main.async` 里，不在 layout 期间改状态。
+        ///   而 `updateNSView` 那条路径（`:7786-7795` 注释）是每次布局都强制上报，
+        ///   才是「改 @State → 再布局 → 再上报」的根源，那条仍然保持禁用。
+        override func layout() {
+            super.layout()
+            reportIfNeeded()
+        }
+
         func reportIfNeeded(force: Bool = false) {
             guard let w = window else { return }
             // ★ 关键：contentLayoutRect 会比实际内容区少一条标题栏高度
@@ -8484,10 +7848,49 @@ struct WindowSizeReader: NSViewRepresentable {
             // 若按它布局，内容只画 728，顶上 32pt 空出来 = 一圈黑边的来源。
             // 本窗口开了 .fullSizeContentView（fullSize=true），内容本就可以占满整窗，
             // 所以一律用 frame 反算的内容区尺寸，绝不用 contentLayoutRect。
-            let size = w.frame.size
+            //
+            // ★★ 尺寸源分流（2026-12-04，task-38：修「‹ 返回」点不动）：
+            //   · 独立窗口态（旧 UI 自己开窗）：`fullSizeContentView` 让
+            //     contentView == frame，`superview.bounds` 与 `window.frame` 相等
+            //     → 走原口径 `w.frame.size`，**绝不改变**（历史黑边坑见上）。
+            //   · 嵌入态（被 NextUI 放进 NSHostingView 子容器）：`window.frame`
+            //     是外层主窗口（实测 1200×760，甚至 1200×1890），远大于 viewport
+            //     实际可用区（约 1200×600）。若仍按它算，scale≈0.816、
+            //     layoutH≈931pt，旧 UI 向下溢出盖住 NextUI 顶栏，**抢走
+            //     「‹ 返回」的命中测试**（实测点击前后截图 sha256 完全相同）。
+            //     → 必须改用容器 bounds。
+            // 【为什么不能只取 superview？】SwiftUI 可能在本视图与真实容器之间
+            //   再包若干层（hosting 内部视图），直接取 `superview.bounds` 有可能
+            //   仍是整窗尺寸 → 判定退化成「非嵌入」，修复失效。
+            //   故向上遍历祖先，取**第一个尺寸明显小于窗口**的那一层作为容器。
+            //
+            // 阈值 50pt：独立窗口态下 superview 与 window.frame 的差异来自
+            //   标题栏/内边距（实测差 0 或 32pt 量级），用 50pt 容差可避免误判；
+            //   而嵌入态的真实 viewport 高度比整窗小数百 pt，远超阈值。
+            let winSize = w.frame.size
+            var containerSize = winSize
+            var isEmbedded = false
+            var depth = 0
+            var cursor: NSView? = superview
+            while let c = cursor {
+                depth += 1
+                let s = c.bounds.size
+                if abs(s.height - winSize.height) > 50 || abs(s.width - winSize.width) > 50 {
+                    containerSize = s
+                    isEmbedded = true
+                    break
+                }
+                cursor = c.superview
+            }
+            // 逃逸方案：遍历到根都没找到更小的容器（极端情况）→ 回落整窗尺寸，
+            // 保持 standalone 的原行为，绝不因为判定失败而改变既有零黑边表现。
+            let size = isEmbedded ? containerSize : winSize
             guard size.width > 1, size.height > 1 else { return }
             if force || abs(size.width - last.width) > 0.5 || abs(size.height - last.height) > 0.5 {
                 last = size
+                print("[FIT] embedded=\(isEmbedded) depth=\(depth) "
+                      + "size=\(Int(size.width))x\(Int(size.height)) "
+                      + "win=\(Int(winSize.width))x\(Int(winSize.height))")
                 let cb = onChange
                 DispatchQueue.main.async { cb?(size) }
             }

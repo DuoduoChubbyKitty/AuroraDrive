@@ -23,6 +23,8 @@ import os
 import Darwin         // OSAllocatedUnfairLock：跨线程锁
 import IOKit.pwr_mgt  // IOPMAssertion：防止系统判定进程空闲并冻结
 import ApplicationServices  // AXIsProcessTrusted：辅助功能权限预检（TCC 自检）
+import ShmBridge           // 定位通道写端 aurora_locate_*（纯 C，见 Sources/ShmBridge/locate_channel.h）
+import AuroraNextUI   // NextUI 主壳（AURORA_NEXT_UI=1 时接管 WindowGroup 内容）
 
 // 应用启动时强制激活窗口到前台（直接 swift 运行时窗口默认不激活）
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -133,6 +135,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
+
+        // 定位真数据线（用户点名解冻的唯一一条）：把定位状态文案的 provider
+        // 注入 NextUI 设置页。AppKit 在主线程回调本方法，但 AppDelegate 未标
+        // @MainActor，故用 assumeIsolated 显式进入主 actor（项目同款写法）。
+        MainActor.assumeIsolated {
+            NXLocateHookInstaller.install()
+            // 自动注入 Core 的开关与三态文案（设置页高级分区）。
+            // 纯闭包赋值、无副作用，引擎进程里装了也不会被消费，故不做分支。
+            NXAutoAttachHookInstaller.install()
+            // 注：DriveState 预热与两个驱动器（NXDriveTickDriver / NXLocateRuntime）的启动
+            // 已移到 `NXHubLiveData.start()`（NXHubView.onAppear）经 NXPanelHooks 闭包触发。
+            // 原因：在 applicationDidFinishLaunching 里预热会让 CoreML 同步加载落在
+            // PrivilegePill.statusDetail → waitUntilExit 的嵌套 run loop drain 中而死锁
+            //（实测 PID 3426 卡 6 分 24 秒、CPU 仅 4.32 秒）；onAppear 时 NSApplication.run
+            // 已运行、主队列干净，与旧 UI 的 @State 初始化时机等价。
+        }
 
         // Daemon 模式检测（历史入口保留：launchd 拉起时带 --daemon）
         let isDaemon = args.contains("--daemon")
@@ -248,8 +266,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if setpriority(PRIO_PROCESS, 0, -20) == 0 {
             print("[App] 进程优先级 nice=-20（最高）")
         }
-        // Game Mode 对抗（持久战）：静音音频 + 每 3s 重新主张 nice/activity/音频
-        GameModeDefender.shared.start()
+        // Defer the audio queue and its timer until there is real-time work.
+        GameModeDefender.shared.enable()
+        // ── 自动注入 Core（默认开；设置页「高级」分区有开关与三态状态行）──
+        // 放在所有一次性 CLI 自检分支（上方均已 exit）之后：只有常驻 UI 进程
+        // 需要轮询游戏进程。引擎进程（--engine）在 main() 已分流、不会走到本
+        // 回调，下面的守卫是防御性的 —— 两个进程各起一份会导致重复注入。
+        if !args.contains("--engine") {
+            AutoAttachCoordinator.shared.start()
+        }
         // ── Game Mode 对抗 ──
         // 由 DriveState 的 GameHUDWindow（左上角绿色帧率 HUD）承担"可见窗口"职责：
         // 它比 1×1 隐形锚点更可能被 gamepolicyd 认作"有可见窗口的应用"，
@@ -583,6 +608,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DriveState.shared.leanRecorder.stop()
         DriveState.shared.leanAnnotateRunner.shutdown()
         DriveState.shared.gameLauncher.localSession.quitOwnedGame()
+        // 自动注入：停掉进程轮询线程（幂等）。不注入、不 attach，只释放定时器。
+        AutoAttachCoordinator.shared.stop()
     }
 
     deinit {
@@ -975,6 +1002,9 @@ struct AuroraDriveLauncher {
                               // ⚠️ 必须登记：本数组是**手写维护**的，漏登记会被
                               //    UI 单实例锁挡掉（`isOneShot` 判定失败 → 直接 exit）。
                               "--flags-help", "--cache-selftest",
+                              // 2026-11-26：ESP 通道 + 浮层几何自检（Anomaly 后端接入）。
+                              // ⚠️ 同款陷阱：登记与分发必须同时存在（--wire-selftest 的教训）。
+                              "--esp-selftest",
                               // 2026-10-06：任务面板 OCR（task-1）+ 任务卡片出图（task-2）。
                               // ⚠️ 同款陷阱：漏登记 → 被 UI 单实例锁挡掉（直接 exit）。
                               "--quest-selftest", "--mc-quest",
@@ -1085,6 +1115,13 @@ struct AuroraDriveLauncher {
         }
         if args.contains("--wire-selftest") {
             let failed = runWireSelfTest()
+            exit(failed == 0 ? 0 : Int32(min(failed, 127)))
+        }
+        // ── ESP 通道自检（--esp-selftest，2026-11-26）──
+        // 不开游戏、不注入 Anomaly 也能验：共享内存布局、写→读往返、
+        // 坐标翻转、碰撞三态、无通道降级。返回失败项数，0 = 全过。
+        if args.contains("--esp-selftest") {
+            let failed = runEspSelfTest()
             exit(failed == 0 ? 0 : Int32(min(failed, 127)))
         }
         // ── 环境开关全表（--flags-help，2026-10-04 A17）──
@@ -1591,6 +1628,44 @@ struct AuroraDriveLauncher {
     }
 }
 
+/// NextUI 模式下主窗口的密码 / 系统服务安装引导宿主。
+///
+/// 【为什么需要它 —— 2026-12-06 修复】
+///   `AURORA_NEXT_UI=1` 时主窗口根视图是 `NXRootView`，`ContentView`
+///   （MissionConsole.swift:6659 的密码 sheet 只挂在它身上）根本不会被实例化
+///   → `DriveState.shared.showBPFPasswordSheet = true` 无处渲染，用户点
+///   「安装 / 提权」毫无反应。本宿主把两个弹窗直接挂到主窗口根视图，与 legacy
+///   `ContentView` 使用同一批 `DriveState` 状态：
+///   · `showBPFPasswordSheet`  → `BPFPasswordSheet`（应用内密码框，一次密码装三守护）
+///   · `showDaemonInstallSheet` → `DaemonInstallSheet`（首次启动安装引导）
+///   legacy 分支的对应 sheet 已按 `AuroraFlags.useNextUI` 关断（MissionConsole.swift），
+///   保证全进程任一时刻最多一个 presenter —— 内嵌旧控制台 / 门户窗口的
+///   `ContentView` 不会再抢这份状态造成双弹窗。
+struct NXPrivilegeSheetHost: View {
+    // DriveState initializes CoreML. Don't create it during window construction.
+    @State private var drive: DriveState?
+
+    var body: some View {
+        NXRootView()
+            .background {
+                if let drive {
+                    @Bindable var state = drive
+                    Color.clear
+                        .sheet(isPresented: $state.showBPFPasswordSheet) {
+                            BPFPasswordSheet(state: drive)
+                        }
+                        .sheet(isPresented: $state.showDaemonInstallSheet) {
+                            DaemonInstallSheet(state: drive)
+                        }
+                }
+            }
+            .task {
+                await Task.yield()
+                if !Task.isCancelled { drive = DriveState.shared }
+            }
+    }
+}
+
 struct AuroraDriveApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
@@ -1598,7 +1673,27 @@ struct AuroraDriveApp: App {
         // 保持 WindowGroup（换成 Window+id 会导致本 app 的 AppKit 生命周期下不开窗）。
         // 退化空壳窗口改由启动清窗 + 关闭窗口恢复来根治，见 AppDelegate。
         WindowGroup {
-            ContentView()
+            // 主壳分流：默认旧 UI（MissionConsole 的 ContentView）；显式
+            // `AURORA_NEXT_UI=1` 才切到 NextUI 液态玻璃壳。见 AuroraFlags.useNextUI。
+            // 用 Group 包一层，使下面那条 .frame/.background/.onAppear 修饰链
+            // 对两种根视图**原样生效** —— 旧 UI 的窗口配置逻辑零改动。
+            Group {
+                if AuroraFlags.useNextUI {
+                    // ★ 2026-12-06 修复：NextUI 模式下主窗口根视图是 NXRootView，
+                    // `ContentView` 根本不会被实例化（MissionConsole.swift:6659 的
+                    // 密码 sheet 只挂在它身上）→ `showBPFPasswordSheet=true` 无处渲染，
+                    // 用户点「安装」没反应。密码 sheet 改由主窗口根视图直接承载，
+                    // 绑定同一 `DriveState.shared` 状态；密码只在弹窗里由用户输入，
+                    // 本处绝不代输、不预填。
+                    // 唯一安全宿主：本进程只有一个主窗口实例（WindowGroup 单窗），
+                    // sheet 只挂在这里不会出现双 presenter；legacy 分支自带 sheet。
+                    NXPrivilegeSheetHost()
+                } else {
+                    // legacy 模式：ContentView 自带两个 sheet（MissionConsole.swift:6659），
+                    // 这里不再重复挂载，避免同一 Bool 出现双 presenter。
+                    ContentView()
+                }
+            }
                 .frame(minWidth: 880, minHeight: 500)
                 // ★ 内容延伸到标题栏之下：只加 .windowStyle(.hiddenTitleBar) 仍会
                 // 保留一条标题栏空间（实测顶部 32pt 纯黑 —— 就是那条黑边）。
@@ -2160,8 +2255,15 @@ func runTaxonomySelfTest() -> Int32 {
     //   三组在词表里**仍声明**（故上方「组数 = 7」不变）但**成员数为 0**。
     //   → 保留这三条 `= 0` 断言而非删除：它们现在是「这三组已无成员」的
     //     **正向契约**，将来若有人把旧分类塞回来，这里会立刻变红。
-    let expect: [String: Int] = ["explore": 450, "resource": 1045, "travel": 28,
-                                 "monster": 254, "shop": 0, "service": 0,
+    // ⚠️ 2026-11-25 全表更新（数据源升级 1777 → 2860 点）：
+    //   数据源从冻结的 10-03 快照换到 MaaNTE-Map 最新权威库（57 类 / 2860 点）。
+    //   旧值 450/1045/28/254 属于 1777 点时代，已全部失效；新值由
+    //   `python3 tools/map/build/build_locations.py` 现算。
+    //   变化性质：**逐点微调（同名点位移中位 8.3px）+ 大量新增（+1233 点 / +15 类）**
+    //   + 新增「城市事件」组（city-crime 97 点，按语义归入既有 service 组）。
+    //   故 service 从 0 → 97 是**新增真实数据**，不是旧分类回流。
+    let expect: [String: Int] = ["explore": 472, "resource": 1925, "travel": 37,
+                                 "monster": 329, "shop": 0, "service": 97,
                                  "landmark": 0]
     // ⚠️ 前置断言：防止「值为 0 因为还没加载」的**假绿**。
     //   `MapDatabase.countByGroup` 是**纯派生量**（从 markers 的内嵌 `group` 现算），
@@ -2187,8 +2289,8 @@ func runTaxonomySelfTest() -> Int32 {
         ck("\(gid) = \(want)", got == want, "实测 \(got)")
     }
     let total = MapDatabase.countByGroup.values.reduce(0, +)
-    // 【2026-10-04】5677 → 1777（= 新数据源 `map_locations.json` 的点位数）。
-    ck("合计 = 1777", total == 1777, "实测 \(total)")
+    // 【2026-10-04】5677 → 1777 →【2026-11-25】2860（MaaNTE-Map 最新权威库）。
+    ck("合计 = 2860", total == 2860, "实测 \(total)")
 
     // ── 覆盖率：每个标记都必须有组（零兜底）──
     //
@@ -2204,7 +2306,7 @@ func runTaxonomySelfTest() -> Int32 {
     //     「词表键集合 == 数据源 id 集合」的防漂移校验。
     print("── 覆盖率 ──")
     let mapped = MapDatabase.markers.filter { $0.group != nil }.count
-    ck("1777 个标记全部有组", mapped == 1777, "实测 \(mapped)")
+    ck("2860 个标记全部有组", mapped == 2860, "实测 \(mapped)")
     ck("无 fallback 条目",
        !MapDatabase.markers.contains { ($0.group ?? "").contains("fallback") })
 
@@ -2246,9 +2348,10 @@ func runTaxonomySelfTest() -> Int32 {
     //    【现断言】新 id → travel。连字符那条历史坑由新 id 形态天然规避。
     let pb = groupOfAll { $0.kind == "phonebooth" }
     ck("phonebooth → travel", pb == ["travel"], "实测 \(pb.sorted())")
-    // ④ 【旧】phone-booth 数量 = 17 → 【新】19（数据源切换后计数变化）
-    ck("phonebooth 数量 = 19",
-       MapDatabase.markers.filter { $0.kind == "phonebooth" }.count == 19,
+    // ④ 【旧】phone-booth 数量 = 17 → 19 →【2026-11-25】18
+    //    （新权威库实测 18；数量随上游数据版本变动，改数必须同时改这里注释）
+    ck("phonebooth 数量 = 18",
+       MapDatabase.markers.filter { $0.kind == "phonebooth" }.count == 18,
        "实测 \(MapDatabase.markers.filter { $0.kind == "phonebooth" }.count)")
 
     // ── AURORA_MAP_DEFAULT_GROUPS 解析（曾只认中文名，传 id 就空白）──
@@ -2262,22 +2365,28 @@ func runTaxonomySelfTest() -> Int32 {
     let bad = MarkerTaxonomy.parseDefaultGroups("根本不存在的组")
     ck("未知 token 被忽略（不产生空地图）", bad.isEmpty, "实测 \(bad.sorted())")
     let dflt = MarkerTaxonomy.defaultOnGroups
-    ck("默认开启 = 传送点,探索度,资源",
-       dflt == ["传送点", "探索度", "资源"], "实测 \(dflt.sorted())")
+    // 【2026-11-25 用户拍板】怪物组改为默认开启：用户核心诉求是
+    //   「小地图上实时看到各处怪物地标」；实测 160m 小地图视野内怪物仅约 2 个点，
+    //   1200m 大地图视野 116 个，不至于糊屏。
+    ck("默认开启 = 传送点,探索度,资源,怪物",
+       dflt == ["传送点", "探索度", "资源", "怪物"], "实测 \(dflt.sorted())")
 
     // ── 过滤顺序 + 计数一致性 ──
     print("── 过滤 / 聚类 ──")
     let cx = MapTileImage.mapPixels / 2, cy = cx
     let spanPx = 1200.0 * (MapTileImage.mapPixels / MapTileImage.worldMetersPerMap)
-    // 【2026-10-04 基线更新】原为「888 点」。数据源切到 `models/map_categories.json`
-    //   （1777 → 新库点位数）后，1200 m 视野内的取点数变为 512。
-    //   ⚠️ 与团数基线同批更新，来源同一：**数据源切换**（非聚类算法变更）。
+    // 【2026-11-25 基线更新】512 → 851。**变更来源：数据源升级**
+    //   （1777 点冻结快照 → MaaNTE-Map 最新权威库 2860 点；+1233 新增点）。
+    //   ⚠️ 这不是聚类算法变更，算法与参数一字未动。
+    //   历史：888（5677 点时代）→ 512（1777 点）→ 851（2860 点）。
     let all = MapDatabase.markersInViewAll(centerX: cx, centerY: cy, spanPx: spanPx)
-    ck("1200 m 视野取点 = 512", all.count == 512, "实测 \(all.count)")
+    ck("1200 m 视野取点 = 851", all.count == 851, "实测 \(all.count)")
 
-    // 【2026-10-04 基线更新】原为「541 点」。默认组（传送点/探索度/资源）过滤后为 426。
+    // 【2026-11-25 基线更新】426 → 705 → 821。最后这次是**怪物组转默认开**导致：
+    //   默认组（传送点/探索度/资源/怪物）在 1200m 视野内共 821 个
+    //   （12 传送点 + 111 探索度 + 582 资源 + 116 怪物）。
     let f = MarkerClusterer.filter(all, enabledLabels: dflt)
-    ck("默认组过滤后 = 426", f.count == 426, "实测 \(f.count)")
+    ck("默认组过滤后 = 821", f.count == 821, "实测 \(f.count)")
     // 关键：**先过滤再聚类**，团的 count 之和必须等于过滤后总数
     //（若先聚类再过滤，count 会包含被隐藏组的成员 —— 数字骗人）
     let cl = MarkerClusterer.cluster(f, spanPx: spanPx, viewWidth: 1000,
@@ -2293,8 +2402,11 @@ func runTaxonomySelfTest() -> Int32 {
     //   取点数与过滤后点数一并变化 → 团数必然改变。本次按实测值重钉基线。
     //   ⚠️ 这是**冻结基线**：只有在数据源或聚类算法**有意变更**时才允许更新，
     //      并必须在同一提交里说明变更来源 —— 否则它就失去「回归探测器」的意义。
-    ck("聚类团数 = 222（过滤后 426 点 / viewWidth 1000）",
-       cl.count == 222, "实测 \(cl.count)")
+    // 【2026-11-25 基线更新】222 → 260 → 273。最后一次是**怪物组转默认开**：
+    //   过滤后 705 → 821 点，网格聚类在同一 viewWidth=1000 下自然多出团。
+    //   聚类算法与参数未变（同一 spanPx / viewWidth / 格原点）—— 变的只有输入集。
+    ck("聚类团数 = 273（过滤后 821 点 / viewWidth 1000）",
+       cl.count == 273, "实测 \(cl.count)")
 
     // 稳定性：同样输入必须同样输出（否则截图无法 A/B 比对）
     let cl2 = MarkerClusterer.cluster(f, spanPx: spanPx, viewWidth: 1000,
@@ -4155,20 +4267,26 @@ private func installDragHandle(on window: NSWindow) {
     theme.addSubview(handle, positioned: .above, relativeTo: cv)
     print("[WindowCfg] 顶部拖拽带已安装（themeFrame, 高 \(Int(h))pt, themeFlipped=\(theme.isFlipped)）")
 
-    // ── 自查：确认拖拽区覆盖正确，且右侧交互区确实让给了下层 ──
-    // 左半段（非交互区）必须 100% 归拖拽带；右半段（交互区）必须 0% 归它，
-    // 否则就是「药丸点不动」复发。
-    let dragWidth = theme.bounds.width - DragHandleView.interactiveRightInset
-    let steps = 40
+    // ── 自查升级：左 / 中 / 右三段分别验证 ──
+    // 左段（返回键区）：必须**不是**拖拽带
+    var leftTaken = 0
+    let leftSteps = 12
+    for i in 0..<leftSteps {
+        let x = DragHandleView.interactiveLeftInset * (CGFloat(i) + 0.5) / CGFloat(leftSteps)
+        if let hp = theme.hitTest(NSPoint(x: x, y: theme.bounds.height - h / 2)),
+           hp === handle { leftTaken += 1 }
+    }
+    // 中段（非交互区）：必须全部是拖拽带
     var dragHits = 0
+    let steps = 40
+    let dragWidth = theme.bounds.width - DragHandleView.interactiveRightInset
+    let midStart = DragHandleView.interactiveLeftInset
     for i in 0..<steps {
-        // 取每格中点，避开 x=0 与 x=width 两条边界
-        // （NSView 的 bounds 是半开区间，边界点落在视图外，采样到那里会误报）
-        let x = dragWidth * (CGFloat(i) + 0.5) / CGFloat(steps)
+        let x = midStart + (dragWidth - midStart) * (CGFloat(i) + 0.5) / CGFloat(steps)
         if let hp = theme.hitTest(NSPoint(x: x, y: theme.bounds.height - h / 2)),
            hp === handle { dragHits += 1 }
     }
-    // 交互区采样：这里必须**不是**拖拽带
+    // 右段（药丸区）：必须**不是**拖拽带（原逻辑保留）
     var leaked = 0
     let probeSteps = 12
     for i in 0..<probeSteps {
@@ -4176,10 +4294,10 @@ private func installDragHandle(on window: NSWindow) {
         if let hp = theme.hitTest(NSPoint(x: x, y: theme.bounds.height - h / 2)),
            hp === handle { leaked += 1 }
     }
-    if dragHits == steps && leaked == 0 {
-        print("[WindowCfg] 顶栏拖拽覆盖 \(dragHits)/\(steps) 可拖；右侧交互区 \(DragHandleView.interactiveRightInset)pt 已让给控件（泄漏 \(leaked)）")
+    if dragHits == steps && leaked == 0 && leftTaken == 0 {
+        print("[WindowCfg] 拖拽带 OK：左段让位(\(DragHandleView.interactiveLeftInset)pt) 中段可拖 \(dragHits)/\(steps) 右段让位(\(DragHandleView.interactiveRightInset)pt, 泄漏 \(leaked))")
     } else {
-        print("[WindowCfg] ⚠️ 拖拽区异常：可拖 \(dragHits)/\(steps)，交互区被吞 \(leaked)（应为 0）")
+        print("[WindowCfg] ⚠️ 拖拽区异常：左段被吞 \(leftTaken)/\(leftSteps)（应 0）、中段可拖 \(dragHits)/\(steps)、右段泄漏 \(leaked)（应 0）")
     }
 }
 
@@ -4206,6 +4324,11 @@ final class DragHandleView: NSView {
     /// + markers ~98，间距 8×2）。留 340pt 冗余，避免边界抖动导致点击落空。
     static let interactiveRightInset: CGFloat = 340
 
+    /// 顶栏左侧「交互区」宽度（pt）：NextUI 驾驶页的「‹ 返回」按钮所在区域。
+    /// 与右侧药丸同理，这块必须让给 SwiftUI，否则无边框窗口的拖拽带会吞掉点击。
+    /// 取值依据：返回胶囊约 60pt 宽 + 左边距 14pt，留 120pt 冗余。
+    static let interactiveLeftInset: CGFloat = 120
+
     override func mouseDown(with event: NSEvent) {
         // 双击 → 缩放（macOS 标准行为）
         if event.clickCount == 2 {
@@ -4226,6 +4349,11 @@ final class DragHandleView: NSView {
         // point 已是本视图自身坐标系（AppKit 在调用前完成转换）
         if point.x >= bounds.width - Self.interactiveRightInset {
             return nil   // 右侧交互区：完全让给下层
+        }
+        // ★ 左侧交互区：「‹ 返回」按钮所在。不放过这里，返回键永远点不动
+        //   （2026-12-04 修：用户实测点不动，真因是这条 58pt 拖拽带吞了左上角点击）
+        if point.x <= Self.interactiveLeftInset {
+            return nil
         }
         return super.hitTest(point)
     }
@@ -5235,7 +5363,11 @@ final class DriveState {
         // 旧行为是超窗即清空 → 小地图反复闪断。现改为「保留最后位置 + 如实标注」，
         // 让用户知道"位置是上一次的"，而不是看到地图突然空掉。
         case "stale":            return "网络定位 · 数据稍旧"
-        default:                 return "等待网络定位"
+        // ⚠️ 2026-12-06 修复：default 原为「等待网络定位」，游戏没开时也显示这句
+        // 会误导用户以为是网络问题。改为中性措辞：无游戏进程时落到 game_not_running 文案。
+        default:                 return gameProcessSnapshot.gameRunning == false
+            ? "游戏未运行 · 无定位数据源"
+            : "等待网络定位"
         }
     }
 
@@ -5332,6 +5464,8 @@ final class DriveState {
     var visualPipelineActive: Bool { positioningMode == .visual || visualFallbackActive }
     /// 故障监视器（真值表见 NetworkFailoverMonitorSelfTest；阈值 150≈10s 接管 / 75≈5s 切回）。
     @ObservationIgnored private var netFailover = NetworkFailoverMonitor()
+    /// 游戏进程是否在跑（进程级判据）。2 秒轮询写入、10Hz 主线程读取。
+    @ObservationIgnored private let gameProcessSnapshot = GameProcessSnapshot()
     /// 上一 tick 的帧序号（检测「画面在动」= 游戏明明在跑）。
     @ObservationIgnored private var lastTickFrameSeq = 0
     /// 当前定位方式（云端→视觉 / 本地→网络 / 未知→按浏览器）。
@@ -5378,9 +5512,119 @@ final class DriveState {
             minimapCalibrating = true
             calibFrames = 0
             ensureVisualLocator()
+            // 标定期先种一次（标定收敛后会按新 revision 再种，见 acceptCalibratedCircle）。
+            seedVisualHintFromNetwork(roiRevision: minimapROIRevision)
         } else {
             minimapROIRevision = CaptureEngine.setMinimapROI(CaptureEngine.minimapROINorm)
             minimapCalibrating = false
+            // 视觉关闭：清掉网络种入的 hint，避免下次接管误用陈年坐标。
+            visualLocHint = nil
+        }
+    }
+
+    /// 用网络定位的最后一次有效坐标给视觉首帧搜索种一个 hint。
+    ///
+    /// 【为什么需要】网络→视觉兜底切换时，视觉的 `visualLocHint` 全仓只在
+    ///   视觉自己搜到后才写（locateVisualFrame）。首帧因此必然无 hint →
+    ///   `track(allowGlobalFallback: true)` 走全图搜索（实测 ~330ms，
+    ///   MapLocBridge.swift:10）。而网络坐标此刻就在 `networkLocateX/Y` 里
+    ///   （网络故障路径只清 score，不动坐标——AuroraDriveApp:5819/5840/6095），
+    ///   且两者**同一坐标系**（都是 13056 全图像素；track 的 hint 注释写明
+    ///   「上一帧全图坐标」，networkLocateX/Y 也是大地图像素）。
+    ///   ⟹ 直接拿来当局部窗口起点，省掉那次全图搜索，**零常驻成本**。
+    ///
+    /// 【边界（必须遵守）】游戏坐标包 15.01s 才一个（CoordinateCapture 实测），
+    ///   hint 最多滞后约 15s，车可能已移动几个车身 → 它只是**起点不是答案**。
+    ///   搜不到时由 `scheduleGlobalLocateIfNeeded` 退回全图（现成路径，限频 1s）。
+    ///
+    /// 【为什么必须传 roiRevision】`locateVisualFrame` 取 hint 时校验
+    ///   `$0.revision == revision`（防换 ROI 后用旧几何的坐标）。种入时若不带
+    ///   当前 revision，会被这条守卫直接判死、等于没种。
+    ///
+    /// - Parameter roiRevision: 刚由 `CaptureEngine.setMinimapROI` 返回的新世代号。
+    private func seedVisualHintFromNetwork(roiRevision: UInt64) {
+        // 只在视觉管线真要跑时种（正常网络驾驶期间绝不触发 → 零成本）。
+        guard visualPipelineActive else { return }
+        let size = visualLocator?.fullMapSize
+        // 判据抽成纯函数（NetworkFailoverMonitor.swift:VisualHintSource），
+        // 让"什么时候不能用这个坐标"能被 --failover-selftest 离线钉死。
+        guard let hint = VisualHintSource.resolve(score: networkLocateScore,
+                                                  mode: networkLocateMode,
+                                                  x: networkLocateX,
+                                                  y: networkLocateY,
+                                                  mapWidth: size?.width,
+                                                  mapHeight: size?.height) else {
+            if networkLocateX.isFinite, networkLocateY.isFinite,
+               networkLocateX > 0, networkLocateY > 0 {
+                dlog("[VISUAL-LOC] hint 丢弃：网络坐标 (\(Int(networkLocateX)),\(Int(networkLocateY)))"
+                     + " score=\(networkLocateScore) mode=\(networkLocateMode)"
+                     + (size.map { " 底图 \($0.width)×\($0.height)" } ?? ""))
+            }
+            return
+        }
+        visualLocHint = (roiRevision, hint.x, hint.y)
+        dlog("[VISUAL-LOC] 视觉首帧 hint 来自网络最后一次坐标 "
+             + "(\(Int(hint.x)),\(Int(hint.y)))"
+             + " mode=\(networkLocateMode) rev=\(roiRevision) hintSource=network")
+    }
+
+    /// 每 tick 推进一次「网络定位故障 → 视觉兜底」状态机。
+    ///
+    /// 【为什么单独成函数（2026-11-25）】本段原先写在 `tick()` 靠后位置，
+    ///   而 `tick()` 会在引擎模式下提前 return（`EngineClient.isActive`）。
+    ///   生产形态正是双进程（UI + `--engine`），于是这段永不执行 ——
+    ///   「网络炸了自动切视觉」在双进程下是死代码，只有 `AURORA_UI_LOCAL=1`
+    ///   单进程时才生效。提到早退之前调用，两种形态都能跑。
+    ///
+    /// 【判据（2026-12-06 起四条，沿用 2026-11-20 设计 + 进程门）】
+    ///   ① 正在驾驶 ② 画面在动 ③ 网络不健康 ④ 游戏进程在跑
+    ///   ⚠️ ② 只说明**采集**在出帧，不说明游戏在跑 —— 游戏没开时采集照样出帧，
+    ///   这正是「没开游戏 10 秒后误降级」的根因，故必须叠加 ④（进程判据）。
+    ///   四条连续满足 150 tick（15Hz≈10s）才接管；恢复需「有流量 + pose live」
+    ///   连续 75 tick（≈5s）。**"stale" 算健康**——游戏 15s 才一个包，
+    ///   包间隙本就是 stale，当故障会天天误切（历史实测）。
+    ///
+    /// 【为什么恢复判据直读抓包器】兜底期间 `runNetworkLocateStep` 被
+    ///   `if visualPipelineActive { return }` 短路，`networkLocateMode` 冻结在
+    ///   故障值，不能再拿它判恢复。
+    ///
+    /// 【进程归属】只在 UI 进程监测（引擎进程不跑 `runNetworkLocateStep`，
+    ///   其 `networkLocateMode` 恒空；引擎的模式由 UI 经 config IPC 下发）。
+    private func stepPositioningFailover() {
+        guard !isEngineHost, positioningMode == .network else { return }
+        let framesAdvanced = frameSequenceCounter != lastTickFrameSeq
+        lastTickFrameSeq = frameSequenceCounter
+        let poseLive = coordinateCapture.map {
+            $0.hasRecentTraffic(window: CoordinateCapture.trafficFreshWindow)
+                && $0.readWithTier().tier == .live
+        } ?? false
+        // 进程判据：本函数可能早于 `runNetworkLocateStep` 首个 tick 执行，
+        // 故这里也做一次幂等启动（已启动则直接返回），避免开局读不到结论。
+        ensureGameProcessSnapshotRunning()
+        let action = netFailover.step(.init(
+            isDriving: isDriving,
+            framesAdvanced: framesAdvanced,
+            // 无法判断（nil）按“不在跑”处理：宁可晚 2 秒再兜底，也不要误降级。
+            gameRunning: gameProcessSnapshot.gameRunningOrOffline,
+            networkHealthy: networkLocateMode == "network" || networkLocateMode == "stale",
+            captureHasTraffic: poseLive,
+            poseLive: poseLive))
+        switch action {
+        case .engage:
+            visualFallbackActive = true
+            setVisualPipeline(true)
+            dlog("[VISUAL-LOC] 网络定位真炸了（持续故障且画面在跑）→ 视觉兜底接管"
+                 + " failStreak=\(netFailover.failStreak) networkLocateMode=\(networkLocateMode)")
+            // 引擎若在跑也切视觉（引擎侧 config 逐字段 if-let 应用）
+            EngineClient.shared.sendCommand(
+                "config", extra: ["positioningMode": PositioningMode.visual.rawValue])
+        case .recover:
+            visualFallbackActive = false
+            setVisualPipeline(false)
+            dlog("[VISUAL-LOC] 网络定位恢复（pose live 持续稳定）→ 切回网络定位")
+            pushConfig(reason: "positioning-fallback-recover")
+        case .none:
+            break
         }
     }
 
@@ -5412,6 +5656,8 @@ final class DriveState {
             minimapCalibrating = false
             minimapROIRevision = CaptureEngine.setMinimapROI(CaptureEngine.minimapROINorm)
             dlog("[VISUAL-LOC] 标定超时（\(calibFrames) 帧未收敛）→ 回退默认 ROI")
+            // 回退同样换了新 revision → 按新世代号补种网络 hint。
+            seedVisualHintFromNetwork(roiRevision: minimapROIRevision)
             return
         }
         guard calibrationJob == nil else { return }
@@ -5447,6 +5693,9 @@ final class DriveState {
         minimapRadiusPerWidth = converged.r / (roi.width * Double(frameW))
         minimapCalibrating = false
         dlog("[VISUAL-LOC] 自动标定收敛 center=(\(Int(converged.cx)),\(Int(converged.cy))) r=\(Int(converged.r)) roi=\(roi) 用\(calibFrames)帧")
+        // 收敛换用了新的 ROI 世代号 → hint 必须按新 revision 补种，
+        // 否则 locateVisualFrame 的 `$0.revision == revision` 守卫会把它判死。
+        seedVisualHintFromNetwork(roiRevision: minimapROIRevision)
     }
 
     // ── 独立限频全局定位（2026-11-21 评审 blocker 修复）──
@@ -5517,7 +5766,9 @@ final class DriveState {
                                  height: CVPixelBufferGetHeight(frame.buffer))
             let detection = GuideLineReader.detect(pixelBuffer: frame.buffer)
             let locator = self.visualLocator
-            let hint = self.visualLocHint.flatMap { $0.revision == revision ? ($0.x, $0.y) : nil }
+            // 本地/网络两种来源共用同一条取值路径（含 revision 校验，见 VisualHintUse）：
+            // 世代号不匹配的旧坐标必须弃用，否则用旧 ROI 几何算出的起点会让局部窗口落偏。
+            let hint = VisualHintUse.take(hint: self.visualLocHint, currentRevision: revision)
             let image = MapLocBridge.cgImageFromBGRA(frame.buffer)
             // ⚠️ allowGlobalFallback: false —— 逐帧路径禁止全局搜索（~330ms 堵 worker，
             // 实测 8/8 超 7ms 红线）。无 hint 时本帧返回空，由 runGlobalLocateIfNeeded 补。
@@ -5791,12 +6042,64 @@ final class DriveState {
         return cc.hasRecentTraffic(window: CoordinateCapture.trafficFreshWindow) ? .ready : .noGame
     }
 
+    /// 确保「游戏进程」后台轮询已启动（幂等）。
+    ///
+    /// 【为什么要惰性启动而不是放 init】`DriveState` 没有显式 init，属性用默认值；
+    ///   把 timer 挂在构造期会在 SwiftUI 每次重建视图时多建一个（虽是单例，
+    ///   但 initialize 顺序不可控）。改在第一次真正需要判据时启动，只启一次。
+    /// 【为什么不能每 tick 同步扫进程】原注释（:5951-5955）已实测：`NSWorkspace`
+    ///   同步取静态信息会把 UI 进程烧到 50%+。故只在这里启一次 2 秒轮询，
+    ///   10Hz 侧只读缓存 Bool。
+    private func ensureGameProcessSnapshotRunning() {
+        guard !gameProcessSnapshot.isWatching else { return }
+        // 先同步测一次，避免开局 2 秒内 `gameRunning` 为 nil 导致门禁放行。
+        gameProcessSnapshot.refreshNow()
+        gameProcessSnapshot.start()
+    }
+
+    /// 把定位状态如实置为「游戏未运行」并清空旧坐标（幂等、先比后写）。
+    ///
+    /// 【为什么要抽出来】两条前置门（进程判据 / 无 30031 流量）结论相同，
+    ///   复位动作必须完全一致；抄两份迟早漂移（本项目已多次踩"两处判据打架"）。
+    /// 【为什么要先比后写】本函数以 10Hz 被调用，状态不变时一次主线程投递都不该发生，
+    ///   否则等于每秒 10 次强制 SwiftUI 重算布局 + WindowServer 重合成。
+    /// 【为什么清坐标】游戏关掉后界面必须停止显示"上次"的位置，
+    ///   否则用户看到的就是一个假的、还在"跳"的定位。
+    private func markNetworkLocateGameNotRunning() {
+        guard networkLocateMode != "game_not_running" || locatorFound else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.networkLocateScore = 0
+            self.networkLocateMode = "game_not_running"
+            self.locatorFound = false
+            self.locatorScore = 0
+            self.networkLocateLastUpdate = .distantPast
+        }
+    }
+
     func runNetworkLocateStep() {
         // 互斥：视觉管线运行时（云端决策 或 故障兜底）网络定位不发布结果
         //（同一会话只允许一个定位生产者；抓包器保持运行供恢复检测用）。
         if visualPipelineActive { return }
+
+        // ── 前置门①：游戏进程没在跑 → 不进抓包分支（2026-12-06 修复）──
+        // 【为什么必须查进程】抓包器是**我们自己**启动的：只要 App 在跑、BPF 能开，
+        //   流量计数器就存在。原实现把「无 30031 流量」当作「游戏没开」，但流量是
+        //   间接证据 —— 游戏开了但包还没来、或抓包没起来，都表现为无流量，
+        //   于是 10 秒后视觉兜底把「游戏没开」误判成「网络炸了」自动降级。
+        //   进程在不在跑是直接证据，先问它，再决定要不要花代价抓包。
+        // 【开销】只读 2 秒轮询的缓存（见 GameProcessSnapshot），10Hz 读到的是
+        //   Bool，不是每次扫进程表 —— 不重演「NSWorkspace 把 UI 烧到 50%」的老问题。
+        ensureGameProcessSnapshotRunning()
+        if gameProcessSnapshot.gameRunning == false {
+            markNetworkLocateGameNotRunning()
+            return
+        }
+
         // 网络定位常开：不做开关判断，直接确保抓包在跑。
         // 懒初始化 CoordinateCapture（纯网络定位，无自愈引擎）
+        // ⚠️ 顺序固定：必须**先确认游戏进程在跑**（上面的门），再启动抓包；
+        //   否则「App 一起来就开抓包、10 秒后降级视觉」会原样复发。
         if coordinateCapture == nil {
             os_unfair_lock_lock(&healerInitLock)
             defer { os_unfair_lock_unlock(&healerInitLock) }
@@ -5823,27 +6126,27 @@ final class DriveState {
             return
         }
 
-        // ── 前置门：30031 端口无流量 = 游戏没在通信，直接如实置为未运行 ──
-        // 判据来自抓包计数器（有包才叫游戏在跑），不查进程。
+        // ── 前置门：30031 端口无流量 = 游戏没在通信，但**游戏进程仍可能在跑** ──
+        // 判据来自抓包计数器（有包才叫游戏在通信），不查进程。
         // 窗口用 CoordinateCapture.trafficFreshWindow（12s）——实测游戏同步包是
         // 突发式（静默间隙最长 9s），旧 3s 窗口会在静默间隙误报"游戏未运行"
         // → 小地图忽明忽暗。
+        //
+        // ⚠️ 2026-12-10 修复：走到这里说明上面的进程门已确认游戏**在跑**
+        //   （`gameProcessSnapshot.gameRunning != false`）。此时无流量只表示
+        //   「抓包没起来 / 包还没来」，绝不能复用 `markNetworkLocateGameNotRunning()`
+        //   —— 那会把 mode 写成 "game_not_running"（LOC_MODE_GAME_OFFLINE=5），
+        //   读端据此显示"游戏未运行 · 无定位数据源"，与进程事实矛盾。
+        //   改用 "no_data"（LOC_MODE_NO_DATA=6）：已抓包、等待定位数据。
         if !cc.hasRecentTraffic(window: CoordinateCapture.trafficFreshWindow) {
             // ⚠️ 只在状态真的变化时才投递主线程。
             //    这个函数以 10Hz 运行，若无脑每帧 async 到主线程，就等于
             //    每秒 10 次强制 SwiftUI 重算布局 + WindowServer 重合成，
-            //    而游戏没开时状态是恒定的「未运行」——纯属白烧 CPU。
-            //    先比后写，状态不变则一次主线程投递都不发生。
-            if networkLocateMode != "game_not_running" || locatorFound {
+            //    而状态恒定时——纯属白烧 CPU。先比后写，状态不变则不投递。
+            if networkLocateMode != "no_data" {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.networkLocateScore = 0
-                    self.networkLocateMode = "game_not_running"
-                    // 不保留旧坐标：游戏关掉后界面必须停止显示"上次"的位置，
-                    // 否则用户看到的就是一个假的、还在"跳"的定位。
-                    self.locatorFound = false
-                    self.locatorScore = 0
-                    self.networkLocateLastUpdate = .distantPast
+                    self?.networkLocateScore = 0
+                    self?.networkLocateMode = "no_data"
                 }
             }
             return
@@ -6120,6 +6423,14 @@ final class DriveState {
     /// 上一帧写调试日志的时间（tick 摘要 1Hz 节流用）
     @ObservationIgnored
     private var lastTickLog = Date.distantPast
+
+    /// 决策日志（`[CTL]`）节流：上一行的时间与量化后的决策值。
+    /// 与 `lastTickLog` 同一约定（都是热路径日志限流），标 `@ObservationIgnored`：
+    /// 纯粹的时间戳/键记账，没有任何视图读它。
+    @ObservationIgnored
+    private var lastCtlLog = Date.distantPast
+    @ObservationIgnored
+    private var lastCtlKey = ""
 
     /// 插帧/超分状态更新节流（1Hz）
     @ObservationIgnored
@@ -7047,6 +7358,21 @@ final class DriveState {
     /// 兼作对抗 Game Mode 的"可见窗口"（见 GameHUDWindow.swift 头注释）
     let gameHUD = GameHUDWindow()
 
+    /// 游戏画面上的实时框框浮层（ESP，Anomaly 后端 → 共享内存 → 本窗口绘制）。
+    ///
+    /// 与 gameHUD 是两个独立窗口，互不依赖：
+    ///   · 是否创建由 `AuroraFlags.espOverlay` 决定（**默认关**，见开关注释）
+    ///   · 数据来自 `/aurora_esp_v1` 共享内存（写端是注入游戏进程的 Anomaly Runtime）
+    ///   · 没有数据时它什么都不画，也不占用任何后台线程（读在主循环 tick 里）
+    let espOverlay = ESPOverlayWindow()
+
+    /// ESP 通道最近一帧的碰撞观测（供在线 RL 的 reward 使用）。
+    ///
+    /// 三态语义与 `OnlineTrainingRuntime.FrameSignals.externalCollision` 一致：
+    /// nil = 无观测（未开 ESP / 通道未连 / 数据过期），让 RL 回落到速度骤降推断。
+    /// 由 `refreshESPOverlay()` 每帧写入；**只有通道健康且数据新鲜**才写 true/false。
+    @ObservationIgnored var espCollisionObservation: Bool?
+
     /// 截屏权限状态（首次启动若未授权，引导用户到系统设置）
     var capturePermissionDenied = false
 
@@ -7468,13 +7794,23 @@ final class DriveState {
 
     // ── 车速表 OCR 读取引擎（Vision，原生帧 ROI 直裁直读，不插值）──
     // CaptureEngine 原生帧 → 后台 OCR 读车速 → 主线程读 speedKmh/speedConfidence
-    let speedOCR = SpeedOCRReader()
+    let speedOCR = SpeedOCRReader(preload: false)
 
     // ── 小地图指针朝向读取器（角色/车辆真·朝向）──
     // 读小地图指针箭头 → 罗盘角。与 `locatorHeading`（视角朝向）互补：
     // 视角可独立转，指针恒指角色正前方。模型 2.78MB / 64×64 / ANE。
     // tick 里同步调一次（亚毫秒级），结果写入 `bodyHeadingDeg`。
-    let pointerReader = PointerHeadingReader()
+    @ObservationIgnored private var pointerReader: PointerHeadingReader?
+    @ObservationIgnored private var pointerLoadStarted = false
+
+    private func preparePointerReader() {
+        guard !pointerLoadStarted else { return }
+        pointerLoadStarted = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let reader = PointerHeadingReader()
+            DispatchQueue.main.async { self?.pointerReader = reader }
+        }
+    }
 
     // ── 任务面板 OCR 读取器（2026-10-06 task-1）──
     // 读左侧任务面板文字 → models/quest_index.json → 世界坐标 → setLocatorTarget。
@@ -7544,6 +7880,20 @@ final class DriveState {
             } else {
                 gameHUD.install()
             }
+        }
+
+        // ── ESP 浮层（游戏画面上的实时框框，Anomaly 后端数据）──
+        //
+        // 为什么放在这里、与 HUD 同一个位置：
+        //   ① 两者都是「压在全屏游戏之上」的辅助窗口，生命周期相同（UI 进程才建）；
+        //   ② `install()` 内部自带三重守卫（开关默认关 / 无 NSApp / 非 --engine），
+        //      这里的 `--engine` 判定是第二道保险 —— 与 HUD 的写法保持一致，
+        //      让「代码里看起来会建窗，引擎进程实际不会」变得一目了然。
+        //
+        // ⚠️ 绝不默认开：ESP 浮层是**整屏尺寸**窗口，必须用户显式
+        //    `AURORA_ESP_OVERLAY=1`（见 AuroraFlags.espOverlay 的红线注释）。
+        if !CommandLine.arguments.contains("--engine") {
+            _ = espOverlay.install()
         }
         // 接线截屏引擎回调
         // onFrame: 每帧调用，更新 currentScreenImage（主线程，SwiftUI 自动刷新）
@@ -8183,7 +8533,7 @@ final class DriveState {
 
     private func prepareDriveModels() {
         inferenceEngineV3.loadForDriving()
-        speedOCR.ensureModelsLoaded()
+        speedOCR.prepareModels()
     }
 
     func managedDriveFailure() -> String? {
@@ -8726,6 +9076,109 @@ final class DriveState {
 
     @ObservationIgnored private var nextTrainingLaneTime: ContinuousClock.Instant = .now
 
+    /// 驱动 ESP 浮层并把碰撞观测转交 RL（每 tick 调用，早退之前）。
+    ///
+    /// 【为什么只有一行】坐标转换、seq 撕裂保护、过期判定、碰撞三态解析
+    /// 全在 `ESPOverlayWindow` / `EspChannelReader` 内部。这里刻意保持薄 ——
+    /// DriveState 已经有上万行，任何多余逻辑都会让「碰撞口径」出现第二份副本。
+    private func refreshESPOverlay() {
+        guard AuroraFlags.espOverlay else { return }
+        espOverlay.refresh(now: ProcessInfo.processInfo.systemUptime)
+        // 先比后写：Bool? 变化才赋值，避免每帧标记 @Observable 失效
+        // （虽已 @ObservationIgnored，但保持项目一致的「先比后写」习惯）
+        if espCollisionObservation != espOverlay.collisionObservation {
+            espCollisionObservation = espOverlay.collisionObservation
+        }
+    }
+
+    // ── 定位通道 /aurora_locate_v1 写端（task-47）────────────────────
+    /// 通道 fd。-1 = 尚未创建 / 创建失败。
+    /// 【为什么 @ObservationIgnored】这些是 tick 级私有状态，不是 UI 数据；
+    ///   不加的话 `@Observable` 会给它们生成观察访问器（项目里已有同款教训：
+    ///   后台/tick 级字段进观察图会白白制造失效通知）。与 `espCollisionObservation` 同款处理。
+    @ObservationIgnored private var locateIpcFD: Int32 = -1
+    /// 创建失败后的重试节流（tick 计数）：避免 15Hz 刷日志。
+    @ObservationIgnored private var locateIPCRetryTick = 0
+    /// 上一次「定位变化」的坐标，用于推断 fix 的产生时刻。
+    @ObservationIgnored private var lastLocateFixXY: (Double, Double) = (-1, -1)
+    @ObservationIgnored private var lastLocateFixTime: Double = 0
+
+    /// 把当前定位快照写进 `/aurora_locate_v1`（tick 调用，15Hz，**无条件写心跳**）。
+    ///
+    /// 【为什么无条件写】无定位时也必须写心跳 —— 读端靠心跳判「写端是否活着」，
+    ///   靠 mode/hasFix 判「有没有定位」。两者正交；停心跳会让读端误判写端已死
+    ///   （设计文档 §5：这正是旧 UI 小地图反复闪断的根因）。
+    ///
+    /// 【坐标系】写 `networkLocateX/Y` = **13056 大地图像素**，不是 UE5 世界坐标
+    ///   （`AuroraDriveApp.swift:5705` 原文注释：「locatorX/Y 是 UE5 厘米，
+    ///   networkLocateX/Y 是大地图像素」）。
+    private func publishLocateSnapshot() {
+        // tick 由 NXDriveTickDriver 以 **15Hz** 驱动（与旧 UI 的 tick 节奏一致），
+        // 故此处不再做 2:1 节流 —— 每次调用即一帧（设计文档 §3.1 要求的 15Hz）。
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // 通道懒创建；失败时节流重试（15Hz 下 300 tick ≈ 20s），避免刷屏。
+        if locateIpcFD < 0 {
+            if locateIPCRetryTick > 0 {
+                locateIPCRetryTick -= 1
+                return
+            }
+            let fd = aurora_locate_create()
+            if fd < 0 {
+                locateIPCRetryTick = 300
+                dlog("[LOCATE-IPC] 创建 /aurora_locate_v1 失败 errno=\(errno)；约 20s 后重试")
+                return
+            }
+            locateIpcFD = fd
+            dlog("[LOCATE-IPC] 定位通道已创建 fd=\(fd)")
+        }
+
+        // 定位有「新值」时更新 fix 产生时刻（无独立上游时间戳，按坐标变化推断）。
+        let x = networkLocateX
+        let y = networkLocateY
+        if x != lastLocateFixXY.0 || y != lastLocateFixXY.1 {
+            lastLocateFixXY = (x, y)
+            lastLocateFixTime = now
+        }
+
+        var rec = aurora_locate_record()
+        rec.x = x
+        rec.y = y
+        rec.score = networkLocateScore
+        rec.heading = networkLocateHeading
+        rec.pitch = networkLocatePitch
+        rec.mode = Self.locateModeCode(networkLocateMode)
+        rec.fix_time = lastLocateFixTime
+
+        var fixFlags: UInt32 = 0
+        let hasFix = locatorFound || (x.isFinite && x > 0 && y.isFinite && y > 0)
+        if hasFix { fixFlags |= 0x1 }                       // LOC_FIX_HAS_FIX
+        if networkLocateMode == "stale" { fixFlags |= 0x2 } // LOC_FIX_COORD_STALE
+        rec.fix_flags = fixFlags
+
+        var flags: UInt32 = 0
+        if visualFallbackActive { flags |= 0x1 }            // LOC_FLAG_FALLBACK_ACTIVE
+
+        // source_seq：上游无包序号字段（全仓 grep 无），按协议填 0 = 无。
+        if aurora_locate_write(locateIpcFD, &rec, flags, now, 0) != 0 {
+            dlog("[LOCATE-IPC] 写入失败 errno=\(errno)")
+        }
+    }
+
+    /// `networkLocateMode` 字符串 → C 侧 `LOC_MODE_*` 编码（`locate_channel.h`）。
+    /// 六个取值与 `AuroraDriveApp.swift:5288-5299` 的 switch 逐字对应。
+    private static func locateModeCode(_ mode: String) -> UInt32 {
+        switch mode {
+        case "network":          return 1   // LOC_MODE_NETWORK
+        case "stale":            return 2   // LOC_MODE_STALE
+        case "visual":           return 3   // LOC_MODE_VISUAL
+        case "not_ready":        return 4   // LOC_MODE_NOT_READY
+        case "game_not_running": return 5   // LOC_MODE_GAME_OFFLINE
+        case "no_data":          return 6   // LOC_MODE_NO_DATA
+        default:                 return 0   // LOC_MODE_NONE
+        }
+    }
+
     private func submitTrainingFrame(_ image: CGImage) {
         let tookOver = EmergencyTakeover.shared.userHoldingKey
         var measurement: TrainingLaneMeasurement?
@@ -8739,7 +9192,11 @@ final class DriveState {
         onlineTrainRuntime.onFrame(image, signals: .init(
             speedKmh: trustedSpeedKmh, speedValid: speedValid,
             tookOver: tookOver, collision: false,
-            laneOffset: 0, laneMeasurement: measurement, manualStop: false))
+            laneOffset: 0, laneMeasurement: measurement, manualStop: false,
+            // ESP/Anomaly 后端给的碰撞观测（可选）：nil = 没观测 → RL 内部回落到
+            // 「按油门但速度骤降」推断，与改动前行为完全一致。
+            // .some(true/false) = 后端明确给出 → 直接采信/抑制推断。
+            externalCollision: espCollisionObservation))
     }
 
     /// 壳模式状态镜像到 @Observable 字段（tick 调用，**先比后写**）。
@@ -9277,7 +9734,12 @@ final class DriveState {
     /// 把「只在 tick() 里被读」的驾驶参数推给引擎（引擎模式下 tick 跑在引擎进程）。
     /// 覆盖：极速模式 / 禁用控制 / 紧急切纯规则 / 专家模式 / 字模模式 / 降级阈值 / 速度上限。
     private func pushEngineConfigIfChanged() {
-        let snap = "\(sportMode)|\(controlDisabled)|\(forceRuleMode)|\(modeLock?.rawValue ?? "-")|\(captureMode.isWindowMode)|\(cloudROIHint)|\(expertMode)|\(glyphMode)|\(String(format: "%.3f", degradeThreshold))|\(String(format: "%.1f", speedLimit))|\(roadCondition.rawValue)|\(autoSpeedEnabled)|\(unlimitedSource.rawValue)"
+        // 网络定位快照：引擎侧视觉兜底要靠它做"切换瞬间的搜索起点"。
+        // 量化到 1px 进快照：网络坐标每秒只更新十几次，量化后不会每帧都触发重发。
+        let netX = networkLocateX.isFinite ? Int(networkLocateX.rounded()) : 0
+        let netY = networkLocateY.isFinite ? Int(networkLocateY.rounded()) : 0
+        let netScore = networkLocateScore.isFinite ? Int((networkLocateScore * 100).rounded()) : 0
+        let snap = "\(sportMode)|\(controlDisabled)|\(forceRuleMode)|\(modeLock?.rawValue ?? "-")|\(captureMode.isWindowMode)|\(cloudROIHint)|\(expertMode)|\(glyphMode)|\(String(format: "%.3f", degradeThreshold))|\(String(format: "%.1f", speedLimit))|\(roadCondition.rawValue)|\(autoSpeedEnabled)|\(unlimitedSource.rawValue)|\(netX)|\(netY)|\(netScore)|\(networkLocateMode)|\(visualFallbackActive)"
         guard snap != lastPushedEngineConfig else { return }
         // ★★★ 2026-10-02 核心修复：**只有真的发出去才记账**。
         //
@@ -9310,6 +9772,15 @@ final class DriveState {
             "roadCondition": roadCondition.rawValue,
             "autoSpeedEnabled": autoSpeedEnabled,
             "unlimitedSource": unlimitedSource.rawValue,
+            // 网络定位最后一次有效坐标 → 引擎进程视觉兜底首帧的搜索起点。
+            // 抓包只跑在 UI 进程（runNetworkLocateStep），引擎拿不到 pcap 结果，
+            // 不传这两个数，引擎侧接管首帧必然退化成 ~330ms 全图搜索。
+            "networkX": networkLocateX,
+            "networkY": networkLocateY,
+            "networkScore": networkLocateScore,
+            "networkMode": networkLocateMode,
+            // 兜底态同步：引擎侧据此判断视觉管线该不该跑（它有自己的 DriveState）。
+            "visualFallback": visualFallbackActive,
         ])
         if ok {
             lastPushedEngineConfig = snap
@@ -9409,10 +9880,18 @@ final class DriveState {
         return nil
     }
 
+    var hasRealtimeWork: Bool {
+        driveRequested || isStreaming || isRecording || leanIsRecording || isOnlineTraining || shellModeActive
+    }
+
     /// 每帧推进（30Hz，由 ContentView 的 Timer 驱动）
     /// 完整决策管线：CoreML推理 → 置信度估计 → 状态机决策 → 按态输出控制量 → 录制
     func tick() {
         stepDrivingSession()
+        GameModeDefender.shared.setActive(hasRealtimeWork)
+        if driveRequested && !EngineClient.shared.isActive && !e2ePerceptionPaused {
+            preparePointerReader()
+        }
         defer { if isDriving && !EngineClient.shared.isActive { auditDriveInference() } }
         // 诊断：tick 实际间隔（>33ms = 主线程掉拍/被卡；配合 capGap/capWork 定位延迟）
         let tickNow = Date()
@@ -9450,7 +9929,8 @@ final class DriveState {
         //   【为什么 tickGap 也一起门控】引擎模式下 UI 的 tick 由 20Hz 定时器驱动，
         //   tickGap 恒定 50ms，本来就不会触发；门控掉避免语义混淆。
         if !EngineClient.shared.isActive {
-            EmergencyTakeover.shared.noteTickGap(tickGapMs)
+            // A scheduled 200 ms standby interval isn't a missed real-time frame.
+            if !EngineMain.isStandby { EmergencyTakeover.shared.noteTickGap(tickGapMs) }
             if yolopxEngine.isLoaded {
                 EmergencyTakeover.shared.noteModelDegraded(yolopxEngine.isDegraded)
             }
@@ -9552,6 +10032,38 @@ final class DriveState {
         // 上行阶段引擎还是 active，早退之后就永远推不动这一步（会让引擎永远不退、
         // 或者永远回不来）。
         stepLeanEngineHandover()
+
+        // ── 网络定位故障兜底监测（2026-11-20 用户需求）──
+        // ⚠️ 2026-11-25 修复：本段原先留在下方（引擎模式早退**之后**），而正常生产形态
+        //   是 UI spawn `--engine` 子进程驾驶 → `EngineClient.isActive` 为真 → tick 在
+        //   早退处 return，本段永不执行。即「网络炸了自动切视觉」在双进程下是**死代码**，
+        //   只有 `AURORA_UI_LOCAL=1` 单进程时才生效（与用户实测矛盾：他要求双进程下也切）。
+        //   现抽成 stepPositioningFailover() 并提到早退之前 —— 两个进程形态都能跑。
+        //   该函数纯读状态 + 推进状态机（幂等），提前执行不改变任何既有语义。
+        stepPositioningFailover()
+
+        // ── 定位通道写入（/aurora_locate_v1，task-47）──
+        // 15Hz 无条件写：无定位也写心跳 —— 这正是「写端活着但没定位」的表达，
+        // 读端据此区分「等定位」与「写端已死」（设计文档 §5）。
+        // 放在引擎模式早退之前：UI 进程（引擎模式）也要写，否则跑到下面 return 就永不执行。
+        // ⚠️ 只在 UI 进程写：引擎进程有自己的 DriveState（isEngineHost=true），
+        //    它的 networkLocateX/Y 恒为初值，若也写会覆盖 UI 的真实坐标。
+        if !isEngineHost {
+            publishLocateSnapshot()
+        }
+
+        // ── ESP 浮层刷新（游戏画面上的实时框框 + RL 碰撞观测）──
+        //
+        // 为什么放在引擎模式早退**之前**（与 stepPositioningFailover 同一个理由）：
+        //   两个进程形态都要刷新 ——
+        //   · UI 进程（引擎模式）：跑到下面 `return`，不提上来就永不执行；
+        //   · UI 本地模式：正常往下走，提前执行也不改变任何既有语义。
+        //   ESP 数据是「注入游戏进程的 Anomaly → 共享内存 → 本进程」，
+        //   与 AuroraDrive 的引擎进程**无关**，故不受 isActive 分流影响。
+        //
+        // 未开 `AURORA_ESP_OVERLAY` 时它是零成本的：`refresh` 第一行就
+        // 检查 isInstalled 并返回（不读共享内存、不建窗口）。
+        refreshESPOverlay()
 
         // ── 引擎模式：只拉取显示数据，本地抓屏/推理/按键全部不跑 ──
         // ⚠️ 壳模式例外：壳模式 start() 虽已 suspend 引擎（isActive 应为 false），但为
@@ -9833,44 +10345,6 @@ final class DriveState {
                 frames = recordEngine.frameCount
             }
         }
-        // ── 网络定位故障兜底监测（2026-11-20 用户需求）──
-        // 正常驾驶（.network）时：帧在动（游戏明明在跑）+ 网络持续无有效定位
-        // = 网络定位真炸了（协议变/抓包挂）→ 视觉接管；pose 恢复 live → 切回。
-        // ⚠️ "stale" 不算炸：游戏 15s 一个坐标包，包间隙本来就是 stale（防误切）。
-        // ⚠️ 仅 UI 进程监测：引擎进程不跑 runNetworkLocateStep（networkLocateMode
-        //    不由它驱动），引擎的模式由 UI 经 config IPC 下发。
-        if !isEngineHost && positioningMode == .network {
-            let framesAdvanced = frameSequenceCounter != lastTickFrameSeq
-            lastTickFrameSeq = frameSequenceCounter
-            // 兜底中直读抓包器判恢复（runNetworkLocateStep 已被兜底短路，
-            // networkLocateMode 冻结在故障值，不能用它判恢复）。
-            let poseLive = coordinateCapture.map {
-                $0.hasRecentTraffic(window: CoordinateCapture.trafficFreshWindow)
-                    && $0.readWithTier().tier == .live
-            } ?? false
-            switch netFailover.step(.init(
-                    isDriving: isDriving,
-                    framesAdvanced: framesAdvanced,
-                    networkHealthy: networkLocateMode == "network" || networkLocateMode == "stale",
-                    captureHasTraffic: poseLive,
-                    poseLive: poseLive)) {
-            case .engage:
-                visualFallbackActive = true
-                setVisualPipeline(true)
-                dlog("[VISUAL-LOC] 网络定位真炸了（持续故障且画面在跑）→ 视觉兜底接管")
-                // 引擎若在跑也切视觉（引擎侧 config 逐字段 if-let 应用）
-                EngineClient.shared.sendCommand(
-                    "config", extra: ["positioningMode": PositioningMode.visual.rawValue])
-            case .recover:
-                visualFallbackActive = false
-                setVisualPipeline(false)
-                dlog("[VISUAL-LOC] 网络定位恢复（pose live 持续稳定）→ 切回网络定位")
-                pushConfig(reason: "positioning-fallback-recover")
-            case .none:
-                break
-            }
-        }
-
         // ── 云游戏视觉定位（小地图 ROI → MapLocBridge）──
         // 决策为视觉 或 兜底激活 时消费；captureQueue 覆盖式跳帧，取最新一份。
         if visualPipelineActive {
@@ -9994,7 +10468,7 @@ final class DriveState {
             //   **不参与任何控制决策** → 与主链路解耦，降到 5Hz（15Hz ÷ 3）。
             //   朝向是低频量（角色转向持续数百毫秒），5Hz 视觉上足够平滑。
             // nil = 模型未加载/推理失败/置信度过低 → UI 回退用视角朝向显示。
-            if !e2ePerceptionPaused, pointerReader.isAvailable, adaptiveFrameCounter % 3 == 0 {
+            if !e2ePerceptionPaused, let pointerReader, pointerReader.isAvailable, adaptiveFrameCounter % 3 == 0 {
                 let ptrStart = PerfBus.stamp()
                 if let h = pointerReader.read(frame: cg) {
                     bodyHeadingDeg = h.headingDeg
@@ -10913,6 +11387,30 @@ final class DriveState {
                 controlEngine.release(.boost)      // 物理 Shift
                 controlEngine.release(.handbrake)  // 物理 Space
             }
+
+            // ── 决策日志（`[CTL]`，经 LogSink → NXLogTap → NextUI 面板）──
+            // 记录**本帧真正下发**的最终控制量：`injectCommand` 已在上面通过
+            // P0-2 防侧翻兜底，四键由 applyCommand 落地；不记推理中间量。
+            //
+            // 【为什么必须双节流】2026-09-30 事故记录（AuroraDriveApp.swift:6248）
+            // 10Hz 无条件 dlog 把主线程打爆（dlog 走文件写入）。此处两个闸叠加：
+            //   ① 1 秒闸：无论如何最多 1 行/秒；
+            //   ② 闸内只在「决策值变了」时打 —— 直道恒定油门/刹车不会刷屏；
+            //      另加 5 秒心跳，保证面板在没有变化的巡航期也能看到当前决策。
+            // 只在真正注入的本帧打（本 else 块外是接管/专家/禁用，不产生按键）。
+            let ctlKey = String(format: "%.2f|%.2f|%.2f", injectCommand.steer,
+                                injectCommand.throttle, injectCommand.brake)
+                + "|" + decided.rawValue + "|" + (brakeHeadsActive ? "brakeheads" : "core")
+            let ctlElapsed = tickNow.timeIntervalSince(lastCtlLog)
+            if ctlElapsed >= 1.0, ctlKey != lastCtlKey || ctlElapsed >= 5.0 {
+                lastCtlKey = ctlKey
+                lastCtlLog = tickNow
+                dlog("[CTL] steer=\(String(format: "%.2f", injectCommand.steer)) "
+                     + "throttle=\(String(format: "%.2f", injectCommand.throttle)) "
+                     + "brake=\(String(format: "%.2f", injectCommand.brake)) "
+                     + "src=\(decided.rawValue) "
+                     + "mode=\(brakeHeadsActive ? "brakeheads" : "core")")
+            }
         }
 
         if let id = driveRequestID, !drivePostLogged, !controlEngine.heldKeys.isEmpty,
@@ -11482,7 +11980,7 @@ struct BPFPasswordSheet: View {
                 Text("安装系统权限")
                     .font(.system(size: 18, weight: .bold, design: .rounded))
                     .foregroundStyle(Aurora.ice)
-                Text("BPF 网络权限 + 性能提权（nice -20 防游戏挤占）\n输入管理员密码，安装后永久生效，重启自动恢复")
+                Text("BPF 网络权限 + 性能提权 + Anomaly 注入代理\n输入管理员密码，一次装全三个系统守护，重启自动恢复")
                     .font(.system(size: 11))
                     .foregroundStyle(Aurora.t2)
                     .multilineTextAlignment(.center)
@@ -11579,7 +12077,7 @@ struct DaemonInstallSheet: View {
                 Text("安装系统级服务")
                     .font(.system(size: 18, weight: .bold, design: .rounded))
                     .foregroundStyle(Aurora.ice)
-                Text("游戏全屏时 macOS 会冻结后台 App\n安装为系统服务可获得最高调度优先级\n防止被冻结，只需输入一次密码")
+                Text("游戏全屏时 macOS 会冻结后台 App\n安装为系统服务可获得最高调度优先级\n只需输入一次密码，一次装全 BPF / 性能提权 / Anomaly 注入代理")
                     .font(.system(size: 11))
                     .foregroundStyle(Aurora.t2)
                     .multilineTextAlignment(.center)
@@ -11613,15 +12111,19 @@ struct DaemonInstallSheet: View {
                     state.daemonInstalling = true
                     state.daemonInstallMessage = ""
                     let pwd = password
-                    let execPath = DaemonSetupManager.currentExecutablePath()
+                    password = ""
                     DispatchQueue.global(qos: .userInitiated).async {
-                        let result = DaemonSetupManager.install(password: pwd, currentExecutablePath: execPath)
+                        let result = PrivilegePill.shared.install(password: pwd)
                         DispatchQueue.main.async {
                             state.daemonInstalling = false
                             state.daemonInstallMessage = result.message
+                            state.daemonInstalled = DaemonSetupManager.isDaemonInstalled()
+                            state.privilegeReady = PrivilegePill.shared.isFullyAuthorized
+                            state.privilegeStatusDetail = PrivilegePill.shared.statusDetail
+                            state.bpfAuthorized = BPFSetupManager.isBPFAvailable()
                             if result.success {
-                                state.daemonInstalled = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                    guard state.daemonInstallMessage == result.message else { return }
                                     state.showDaemonInstallSheet = false
                                     state.daemonInstallMessage = ""
                                 }
@@ -12327,6 +12829,10 @@ final class LogSink: @unchecked Sendable {
 
     /// 调用线程入口：只做内存 append（快路径）
     func append(_ data: Data, to path: String) {
+        // 只读旁路：给 NextUI 的决策日志窗口提供内存里的最近日志（见 NextUIBridge.swift）。
+        // 放在最前面是因为它必须覆盖所有写出路径 —— 包括下面的 forceSync 提前返回分支。
+        // 自身加锁、容量有上限、失败静默忽略（日志旁路绝不能影响落盘）。
+        NXLogTap.shared.ingest(data)
         if forceSync {
             _ = LogSink.syncWrite(data, to: path, resolved: &resolvedPath)
             return

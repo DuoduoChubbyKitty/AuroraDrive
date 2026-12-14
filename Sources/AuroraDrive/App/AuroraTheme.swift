@@ -35,7 +35,7 @@ enum Aurora {
     // MARK: 底色 —— 纯黑阶梯
     // ══════════════════════════════════════════════════════════════
 
-    static let void   = Color(hex: 0x03060B)              // --void
+    static let void   = Color(hex: 0x0B0A14)              // --void  (对齐 NextUI space0)
     static let s0     = Color(hex: 0x080F1A, alpha: 0.55)  // --s0
     static let s1     = Color(hex: 0x0B1422, alpha: 0.72)  // --s1
     static let s2     = Color(hex: 0x0F1A2C, alpha: 0.84)  // --s2
@@ -60,17 +60,17 @@ enum Aurora {
     static let hair3 = Color(hex: 0x8CBEFF, alpha: 0.28)   // --hair-3
     static let hair4 = Color(hex: 0x8CBEFF, alpha: 0.42)
 
-    static let ice     = Color(hex: 0x4CC9FF)              // --ice
-    static let iceLo   = Color(hex: 0x4CC9FF, alpha: 0.34) // --ice-lo
-    static let iceHi   = Color(hex: 0x8EE0FF)              // --ice-hi
-    static let iceGlow = Color(hex: 0x4CC9FF, alpha: 0.14) // --ice-glow
-    static let iceWash = Color(hex: 0x4CC9FF, alpha: 0.07) // --ice-wash
+    static let ice     = Color(hex: 0x2DD4BF)              // --ice  (对齐 NextUI accent)
+    static let iceLo   = Color(hex: 0x2DD4BF, alpha: 0.34) // --ice-lo  (随 ice 换色相)
+    static let iceHi   = Color(hex: 0x64D4C6)              // --ice-hi  (同色相提亮档)
+    static let iceGlow = Color(hex: 0x2DD4BF, alpha: 0.14) // --ice-glow  (随 ice 换色相)
+    static let iceWash = Color(hex: 0x2DD4BF, alpha: 0.07) // --ice-wash  (随 ice 换色相)
 
     static let ok     = Color(hex: 0x34E5AA)               // --ok
     static let okLo   = Color(hex: 0x34E5AA, alpha: 0.16)  // --ok-lo
     static let amber  = Color(hex: 0xFFB648)               // --amber
     static let danger = Color(hex: 0xFF5468)               // --danger
-    static let violet = Color(hex: 0xA98BFF)               // --violet
+    static let violet = Color(hex: 0x8B5CF6)               // --violet  (对齐 NextUI accent2)
 
     static let t1 = Color(hex: 0xE9F3FF)                   // --txt
     static let t2 = Color(hex: 0xE9F3FF, alpha: 0.62)      // --txt-2
