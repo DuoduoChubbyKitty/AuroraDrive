@@ -2,107 +2,77 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
-import Darwin
 
-/// 系统权限服务编排器（引擎拆分后的简化版）。
+/// 系统服务安装状态。安装入口统一由 PrivilegePill 提供。
 ///
-/// 背景：原「用户会话 XPC Agent」方案**已废弃**——
-///   实测 launchd 拉起的后台进程拿不到 TCC 权限（ax=false、screen=false），
-///   驾驶引擎改为由主程序 spawn 的子进程承担（沿进程链继承权限，
-///   见 EngineMain.swift / EngineClient.swift）。
-/// 因此本文件只保留与驾驶无关的 BPF 权限服务（root LaunchDaemon），
-/// 以及若干兼容旧调用点的空壳入口。
-///
-/// 边界：
-/// - BPF 权限由独立 root LaunchDaemon 负责（抓包定位用，与驾驶引擎无关）；
-/// - 不保存密码，也不把密码放入 argv、脚本或日志；管理员授权由 macOS 原生授权对话框完成。
+/// ⚠️ 2026-12-06：此前本类只核对 BPF / priority 两个 plist，**漏掉了
+/// com.aurora.anomaly-agent**。而 `PrivilegePill.installScript` 是一次性装三个
+/// 守护（BPF + priority + Anomaly 特权代理），检测少一个的直接后果是：
+/// 老用户机器上 agent 从未装上，UI 却因为前两个就位而显示「已安装」，
+/// 于是安装脚本再也不会被触发 —— 用户要么永远没有 agent，要么被迫再输一次
+/// 密码重装（违反「一次授权全部搞定」的产品约束）。
+/// 因此：**安装状态必须覆盖安装脚本会装的每一个组件**，缺一即未完成。
 struct DaemonSetupManager {
+
+    /// Anomaly 特权代理二进制（installScript 第 3 段编译并 install 的产物）。
+    static let anomalyAgentBinaryPath = "/usr/local/bin/aurora-anomaly-agent"
+
+    /// Anomaly 特权代理的 LaunchDaemon 描述文件。
+    static let anomalyAgentPlistPath = "/Library/LaunchDaemons/com.aurora.anomaly-agent.plist"
+
+    /// Anomaly 特权代理的构建戳文件（安装时写入，内容 = 编译进本程序的
+    /// `PrivilegePill.anomalyAgentBuildStamp`）。
+    static let anomalyAgentStampPath = "/usr/local/bin/aurora-anomaly-agent.stamp"
+
+    /// launchd 服务标签（system 域）。
+    static let anomalyAgentServiceLabel = "com.aurora.anomaly-agent"
 
     /// 旧 UI 兼容：引擎架构已不再有 daemon 模式。
     static func isRunningAsDaemon() -> Bool { false }
 
-    /// 旧 UI 兼容：用户会话 Agent 方案已废弃，永远视为「未安装」。
-    static func isDaemonInstalled() -> Bool { false }
-
-    /// 现在只有 BPF 权限需要安装。
-    static func needsInstall() -> Bool {
-        !BPFSetupManager.isBPFAvailable()
+    /// 三个守护是否都装好（与 installScript 的安装集合严格一一对应）。
+    static func isDaemonInstalled() -> Bool {
+        BPFSetupManager.isLaunchDaemonInstalled()
+            && PrioritySetupManager.isLaunchDaemonInstalled()
+            && isAnomalyAgentInstalled()
     }
 
-    /// 旧调用点兼容入口。password 参数保留仅为兼容旧 UI，实际不会读取或保存。
-    @discardableResult
-    static func install(password: String, currentExecutablePath: String) -> (success: Bool, message: String) {
-        install(currentExecutablePath: currentExecutablePath)
-    }
-
-    /// 只安装 BPF root LaunchDaemon（不再安装任何 launchd Agent）。
-    static func install(currentExecutablePath: String) -> (success: Bool, message: String) {
-        if BPFSetupManager.isBPFAvailable() {
-            return (true, "BPF 权限已可用")
-        }
-        return installBPFWithSystemAuthorization()
-    }
-
-    /// 旧调用点兼容：不再有需要卸载的用户会话 Agent。
-    static func uninstall(password: String) -> (success: Bool, message: String) {
-        (true, "无需卸载：用户会话 Agent 方案已废弃")
-    }
-
-    static func currentExecutablePath() -> String {
-        URL(fileURLWithPath: CommandLine.arguments[0])
-            .standardizedFileURL.resolvingSymlinksInPath().path
-    }
-
-    // MARK: - BPF root LaunchDaemon
-
-    /// ⚠️ 已停用（2026-09-23）：原生授权路径。
+    /// Anomaly 特权代理是否已安装：二进制、plist、构建戳三者必须同时就位。
     ///
-    /// 这里原来是 `do shell script "/bin/sh ..." with administrator privileges`，
-    /// 会弹 macOS 系统授权框 —— 用户明确要求不要用原生授权。
-    /// 提权统一改走 `PrivilegePill`（应用内输密码 + sudo -S）。
-    private static func installBPFWithSystemAuthorization() -> (success: Bool, message: String) {
-        return (false, "此路径已停用：请使用应用内提权（PrivilegePill），不要调用原生授权")
-    }
-
-    private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    private struct CommandResult {
-        let status: Int32
-        let output: String
-    }
-
-    private static func run(_ path: String, _ arguments: [String], allowFailure: Bool = false,
-                            timeout: TimeInterval? = nil) -> CommandResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        do {
-            try process.run()
-            if let timeout {
-                let deadline = Date().addingTimeInterval(timeout)
-                while process.isRunning, Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-                if process.isRunning {
-                    process.terminate()
-                    return CommandResult(status: -1, output: "命令超时")
-                }
-            } else {
-                process.waitUntilExit()
-            }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
-            if !allowFailure && process.terminationStatus != 0 {
-                return CommandResult(status: process.terminationStatus, output: output)
-            }
-            return CommandResult(status: process.terminationStatus, output: output)
-        } catch {
-            return CommandResult(status: -1, output: error.localizedDescription)
+    /// 只查 plist 不够（plist 在但二进制被删 → launchd 反复重启失败）；
+    /// 只查二进制也不够（二进制在但没注册 → 客户端永远连不上 socket）。
+    ///
+    /// ⚠️ 2026-12-10 补构建戳：仅凭「二进制存在」判定，会让**内嵌 agent 源码改动
+    ///   后老机器永远不重装** —— 文件一直都在，判定恒为已安装，安装入口再也不触发。
+    ///   现在要求戳内容等于本程序编译进去的 `PrivilegePill.anomalyAgentBuildStamp`：
+    ///   源码一改、常量一升，戳就对不上，老机器立刻判为未安装并强制重装。
+    ///   失败关闭：文件缺失 / 读不出 / 内容不符，一律返回 false。
+    static func isAnomalyAgentInstalled() -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: anomalyAgentBinaryPath),
+              fm.fileExists(atPath: anomalyAgentPlistPath) else {
+            return false
         }
+        guard let stampData = fm.contents(atPath: anomalyAgentStampPath),
+              let installedStamp = String(data: stampData, encoding: .utf8) else {
+            return false
+        }
+        let trimmedStamp = installedStamp.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedStamp == PrivilegePill.anomalyAgentBuildStamp
+    }
+
+    /// Anomaly 特权代理是否已在 launchd 注册。
+    ///
+    /// ⚠️ 不能复用 `PrioritySetupManager.isRunning()` 那种「state = running」
+    /// 判定：本守护是 **socket 按需唤醒**（plist 的 Sockets 段由 launchd 持有
+    /// socket，客户端 connect 时才拉起进程，空闲 30 秒自行退出）。空闲态下
+    /// launchd 报的是 waiting 而不是 running，用 running 判定会永远显示未就绪。
+    /// 这里只要求「服务已注册」（launchctl print 退出码 0）。
+    static func isAnomalyAgentRegistered() -> Bool {
+        LaunchdStatus.read(anomalyAgentServiceLabel) != nil
+    }
+
+    static func needsInstall() -> Bool {
+        !isDaemonInstalled() || !PrivilegePill.shared.isFullyAuthorized
     }
 }

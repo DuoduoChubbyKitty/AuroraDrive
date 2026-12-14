@@ -39,17 +39,18 @@ struct BPFSetupManager {
         return nil
     }
 
-    /// 列出所有不可读写的 bpf 设备（诊断用，让 UI 能如实说明卡在哪）
-    static func lockedBPFDevices() -> [String] {
-        var out: [String] = []
+    /// 记录每个不可读写设备的 errno，供安装和权限状态诊断。
+    static func lockedBPFDevices() -> [(path: String, error: Int32)] {
+        var out: [(path: String, error: Int32)] = []
         for i in 0..<64 {
             let path = "/dev/bpf\(i)"
             guard FileManager.default.fileExists(atPath: path) else {
                 if i > 8 { break }
                 continue
             }
-            if path.withCString({ access($0, Int32(O_RDWR)) }) != 0 {
-                out.append(path)
+            let error = path.withCString { access($0, Int32(O_RDWR)) == 0 ? 0 : errno }
+            if error != 0 {
+                out.append((path, error))
             }
         }
         return out
@@ -84,22 +85,6 @@ struct BPFSetupManager {
         return isLaunchDaemonInstalled() && !isLaunchDaemonLoaded()
     }
     
-    /// ⚠️ 已停用（2026-09-23）：原生授权路径。
-    ///
-    /// 这里原来是 `do shell script ... password "..." with administrator privileges`，
-    /// 有两个致命问题：
-    ///   ① 密码硬编码/明文进 argv —— 发布版别人的密码当然不是本机那个，必然失败；
-    ///   ② 走 macOS 原生授权弹窗 —— 用户明确要求**不要**用原生授权
-    ///      （反复索要系统授权会被 macOS 标记为可疑行为，对开源项目声誉有害）。
-    ///
-    /// 提权已统一改走 `PrivilegePill`（应用内输密码 + `sudo -S`，密码经 stdin）。
-    /// 这个函数保留仅为兼容旧调用点，调用即返回失败，绝不执行任何提权动作。
-    @available(*, deprecated, message: "已改用 PrivilegePill.shared.install(password:)")
-    static func install(password: String) -> (success: Bool, message: String) {
-        _ = password
-        return (false, "此路径已停用：请使用应用内提权（PrivilegePill），不要调用原生授权")
-    }
-
     /// 尝试立即chmod BPF（不需要密码，如果LaunchDaemon已装但BPF还没chmod）
     static func tryImmediateChmod() -> Bool {
         let task = Process()

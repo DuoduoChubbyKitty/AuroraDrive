@@ -54,6 +54,9 @@ final class GameModeDefender {
     private var napToken: NSObjectProtocol?
     private var reassertCount = 0
     private var audioActive = false
+    private let queue = DispatchQueue(label: "aurora.defender", qos: .userInteractive)
+    @MainActor private var enabled = false
+    @MainActor private var active = false
 
     /// 本进程角色（日志用）
     private var role: String {
@@ -88,8 +91,29 @@ final class GameModeDefender {
 
     // MARK: - 启动
 
-    /// 启动全部对抗措施（幂等）
-    func start() {
+    /// Only UI and engine startup opt in. Self-tests also create DriveState.
+    @MainActor func enable() { enabled = true }
+
+    @MainActor func setActive(_ needed: Bool) {
+        guard enabled, active != needed else { return }
+        active = needed
+        queue.async {
+            if needed { Self.shared.start() } else { Self.shared.stop() }
+        }
+    }
+
+    private func stop() {
+        timer?.cancel()
+        timer = nil
+        if let audioQueue { AudioQueueDispose(audioQueue, true) }
+        audioQueue = nil
+        audioBuffers.removeAll()
+        audioActive = false
+        if let napToken { ProcessInfo.processInfo.endActivity(napToken) }
+        napToken = nil
+    }
+
+    private func start() {
         guard timer == nil else { return }
         log("─ 持久战启动：静音音频 + 每 3s 重新主张 ─")
         startSilentAudio()
@@ -143,6 +167,8 @@ final class GameModeDefender {
             audioActive = true
             log("✓ 静音音频已启动（AudioQueue 2×11025 帧零采样循环；audible=活跃 + CoreAudio 实时线程）")
         } else {
+            AudioQueueDispose(q, true)
+            audioBuffers.removeAll()
             log("✗ 静音音频启动失败（AudioQueueStart status=\(startSt)）")
         }
     }
@@ -150,8 +176,7 @@ final class GameModeDefender {
     // MARK: - 措施 2：持续重新主张
 
     private func startReassertLoop() {
-        let q = DispatchQueue(label: "aurora.defender", qos: .userInteractive)
-        let t = DispatchSource.makeTimerSource(queue: q)
+        let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 3, repeating: 3.0, leeway: .milliseconds(200))
         t.setEventHandler { [weak self] in self?.reassert() }
         t.resume()

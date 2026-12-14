@@ -20,6 +20,38 @@
 
 import Foundation
 
+/// 后台只读探测：由调用队列回收子进程，不再为每条查询调度 Process 退出通知。
+enum LaunchdStatus {
+    static func read(_ label: String) -> Data? {
+        let output = Pipe()
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return nil }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else { return nil }
+        defer { posix_spawnattr_destroy(&attr) }
+        guard posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
+              posix_spawn_file_actions_adddup2(&actions, output.fileHandleForWriting.fileDescriptor, STDOUT_FILENO) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0 else { return nil }
+
+        var args = ["/bin/launchctl", "print", "system/\(label)"].map { $0.withCString { strdup($0) } }
+        defer { args.forEach { free($0) } }
+        guard !args.contains(nil) else { return nil }
+        args.append(nil)
+        var pid: pid_t = 0
+        guard posix_spawn(&pid, "/bin/launchctl", &actions, &attr, &args, environ) == 0 else { return nil }
+        output.fileHandleForWriting.closeFile()
+        // 先排空管道，再等待这个子进程；绝不回收引擎等其它子进程。
+        let data = try? output.fileHandleForReading.readToEnd()
+        var status: Int32 = 0
+        var child: pid_t
+        repeat { child = waitpid(pid, &status, 0) } while child == -1 && errno == EINTR
+        guard child == pid, status == 0 else { return nil }
+        return data ?? Data()
+    }
+}
+
 enum PrioritySetupManager {
 
     static let scriptPath = "/usr/local/bin/aurora-priority.sh"
@@ -31,32 +63,17 @@ enum PrioritySetupManager {
         FileManager.default.fileExists(atPath: plistPath)
     }
 
-    /// 守护进程是否正在运行
+    /// 从系统域核对 launchd 的服务状态。
     static func isRunning() -> Bool {
-        let task = Process()
-        task.launchPath = "/bin/sh"
-        task.arguments = ["-c", "pgrep -f aurora-priority.sh >/dev/null 2>&1"]
-        do {
-            try task.run()
-            task.waitUntilExit()
-            return task.terminationStatus == 0
-        } catch {
-            return false
+        guard let data = LaunchdStatus.read(serviceLabel) else { return false }
+        return String(decoding: data, as: UTF8.self).split(separator: "\n").contains {
+            $0.trimmingCharacters(in: .whitespaces) == "state = running"
         }
     }
 
     /// 语义化别名（供 PrivilegePill 判定「权限是否真的可用」）。
     /// 与 isRunning 同义：plist 装过 ≠ 守护在跑，必须实测进程存在。
     static func isDaemonRunning() -> Bool { isRunning() }
-
-    /// ⚠️ 已停用（2026-09-23）：原生授权路径。
-    /// 同 BPFSetupManager.install —— 密码硬编码 + 走 macOS 原生授权弹窗，
-    /// 两者都是用户明确禁止的。提权统一改走 `PrivilegePill`。
-    @available(*, deprecated, message: "已改用 PrivilegePill.shared.install(password:)")
-    static func install(password: String) -> (success: Bool, message: String) {
-        _ = password
-        return (false, "此路径已停用：请使用应用内提权（PrivilegePill），不要调用原生授权")
-    }
 
     /// 当前 AuroraDriveUI 进程的实际 nice 值（诊断用；-20 = 提权生效）
     static func currentNice(pid: pid_t) -> Int32? {

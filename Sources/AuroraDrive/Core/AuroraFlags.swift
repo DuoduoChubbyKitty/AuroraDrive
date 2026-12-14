@@ -444,6 +444,62 @@ enum AuroraFlags {
     static let cacheEnabled = boolNotZero("AURORA_CACHE", default: true)
 
     // ═══════════════════════════════════════════════════════════════════════
+    // MARK: J. ESP 浮层 / Anomaly 后端（4，2026-11-26 新增）
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// ESP 浮层总开关（**默认关**）。
+    ///
+    /// 【为什么默认关】本开关会创建**覆盖整块屏幕**的透明浮层窗口
+    /// （`App/ESPOverlayWindow.swift`）。项目历史上有过「全屏不透明黑窗
+    /// 盖住用户两块屏」的事故，凡是全屏尺寸的窗口一律不默认开启 ——
+    /// 必须由用户显式 `AURORA_ESP_OVERLAY=1` 打开。这与项目里「新增功能
+    /// 默认关」的既有约定一致（见 `questOCR` 注释的反向对照）。
+    ///
+    /// 关闭时：不创建窗口、不映射 ESP 共享内存，整个 ESP 链路零开销。
+    static let espOverlay = bool("AURORA_ESP_OVERLAY", default: false)
+
+    /// ESP 通道 + 浮层诊断日志（连接、版本失配、丢弃条目原因）。
+    static let espDiag = bool("AURORA_ESP_DIAG", default: false)
+
+    /// 新 UI（NextUI 液态玻璃）主壳开关（**默认开**）。
+    ///
+    /// 【为什么默认开】裸可执行形态没有 Info.plist，LSEnvironment 不生效，
+    ///   环境变量不会被自动注入；因此二进制自身必须默认新 UI。
+    ///   旧 UI（MissionConsole 的 ContentView）仍可用 `AURORA_NEXT_UI=0` 显式回退。
+    static let useNextUI = bool("AURORA_NEXT_UI", default: true)
+
+    /// `--esp-selftest` 读**已存在**的外部通道而不自建（验证真实写端 → 产品读端）。
+    ///
+    /// 为什么需要单独一个开关：默认自检会 `shm_unlink` 后自建通道，若此时有
+    /// 测试写端/Anomaly 在跑，等于把对方的通道删掉。本开关把自检降级成纯消费者。
+    static let espReadExisting = bool("AURORA_ESP_READ_EXISTING", default: false)
+
+    /// ESP 数据新鲜度上限（秒）。超过它就当作「写端已死/游戏已退出」，
+    /// 清空浮层。默认 0.5s —— 30Hz 下约 15 帧没更新才算过期，
+    /// 既不会因为一两帧抖动闪掉，也不会让游戏退出后留一堆框在桌面上。
+    static let espStaleSeconds = dbl("AURORA_ESP_STALE_S", default: 0.5)
+
+    /// ESP 浮层刷新限频（Hz）。默认 30；`0` = 每次 tick 都刷新。
+    /// 为什么限频：浮层是 `.screenSaver` 层级，WindowServer 每个合成帧都要
+    /// 把它重新叠加一次（HUD 的 ABBA 实测记录在 `AURORA_DISABLE_HUD` 注释里）。
+    /// 30Hz 对「框着移动目标」已经足够顺滑，再快纯属白烧。
+    static let espRefreshHz: Double = {
+        let v = dbl("AURORA_ESP_REFRESH_HZ", default: 30)
+        return (v > 0 && v <= 120) ? v : 30
+    }()
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // MARK: K. 装备库存通道（1，2026-12-02 新增）
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// 装备通道诊断日志（连接、版本失配、撕裂重试、心跳判死原因）。
+    ///
+    /// 为什么单独一个开关而不是复用 `espDiag`：两条通道的写端生命周期不同 ——
+    /// ESP 是 30Hz 常开，装备是低频按需发布。排障装备读不到时若被 ESP 的
+    /// 高频日志刷屏，关键信息会被埋掉。
+    static let equipDiag = bool("AURORA_EQUIP_DIAG", default: false)
+
+    // ═══════════════════════════════════════════════════════════════════════
     // MARK: 全表
     // ═══════════════════════════════════════════════════════════════════════
 
@@ -540,6 +596,15 @@ enum AuroraFlags {
         .init(key: "AURORA_BENCH_DRAG_PX", defaultValue: "8", summary: "--mc-map-bench 每轮视口平移量 px（0=旧口径，测的其实是光栅化）", isDiagnostic: true, readBy: "App/MissionConsole.swift"),
         // I. 缓存
         .init(key: "AURORA_CACHE", defaultValue: "1", summary: "缓存层总开关（0=全部直通，ABBA 对比用）", isDiagnostic: true, readBy: "Core/AuroraCache.swift"),
+        // J. ESP 浮层 / Anomaly 后端
+        .init(key: "AURORA_ESP_OVERLAY", defaultValue: "0", summary: "ESP 浮层总开关（默认关：会创建全屏尺寸透明窗口）", isDiagnostic: false, readBy: "App/ESPOverlayWindow.swift"),
+        .init(key: "AURORA_ESP_DIAG", defaultValue: "0", summary: "ESP 通道诊断日志（连接/版本失配/丢弃条目）", isDiagnostic: true, readBy: "Core/EspIpc.swift"),
+        .init(key: "AURORA_ESP_STALE_S", defaultValue: "0.5", summary: "ESP 数据新鲜度上限（秒），超过清空浮层", isDiagnostic: false, readBy: "App/ESPOverlayWindow.swift"),
+        .init(key: "AURORA_ESP_REFRESH_HZ", defaultValue: "30", summary: "ESP 浮层刷新限频 Hz（0=每 tick 刷）", isDiagnostic: true, readBy: "App/ESPOverlayWindow.swift"),
+        // K. 装备库存通道
+        .init(key: "AURORA_EQUIP_DIAG", defaultValue: "0", summary: "装备通道诊断日志（连接/版本失配/撕裂/心跳判死）", isDiagnostic: true, readBy: "Core/EquipIpc.swift"),
+        // L. 主壳切换（2026-12-03 新增）
+        .init(key: "AURORA_NEXT_UI", defaultValue: "0", summary: "主窗口内容切 NextUI 液态玻璃壳（默认 0=旧 UI，秒级回退）", isDiagnostic: false, readBy: "App/AuroraDriveApp.swift"),
     ]
 
     // ═══════════════════════════════════════════════════════════════════════

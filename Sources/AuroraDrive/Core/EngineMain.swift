@@ -35,6 +35,7 @@
 // ============================================================================
 
 import Foundation
+import Observation
 import Darwin
 import AppKit
 import ApplicationServices
@@ -640,7 +641,9 @@ enum EngineGlobals {
     /// SIGTERM/SIGINT 置位（由主流 tick 检查后安全停车退出）
     nonisolated(unsafe) static var shutdownRequested = false
     /// UI 是否请求「全分辨率帧」（开了插帧才需要，否则发 480 宽省带宽）
-    @MainActor static var wantFullFrame = false
+    @MainActor static var wantFullFrame = false {
+        didSet { if oldValue != wantFullFrame { EngineMain.applyIdleCadence() } }
+    }
     /// 最新全分辨率帧（采集线程写 / 主线程读，用锁保护；覆盖式=天然跳帧）
     nonisolated(unsafe) static var latestFullFrame: CVPixelBuffer?
     nonisolated(unsafe) static let latestFullFrameLock = NSLock()
@@ -774,6 +777,28 @@ enum EngineMain {
     /// ⚠️ 2026-10-22：20→15（用户实测 20Hz 下游戏被压到 8-14Hz，性能不够用）
     static var engineTickHz: Double = 15.0
 
+    // Keep the 5 Hz status stream alive in standby. A session request must not
+    // wait on the next 200 ms deadline to restore the configured cadence.
+    @MainActor private static var needsRealtime = true
+    @MainActor private(set) static var isStandby = false
+
+    @MainActor private static func watchActivity() {
+        guard let state = EngineGlobals.state else { return }
+        needsRealtime = withObservationTracking {
+            state.hasRealtimeWork || EmergencyTakeover.shared.takeoverActive
+        } onChange: {
+            DispatchQueue.main.async { watchActivity() }
+        }
+        applyIdleCadence()
+    }
+
+    @MainActor static func applyIdleCadence() {
+        let standby = !needsRealtime && !EngineGlobals.wantFullFrame
+        guard standby != isStandby else { return }
+        isStandby = standby
+        setTickHz(engineTickHz)
+    }
+
     /// tick 定时器**已生效**的频率（诊断/心跳回显用；与 engineTickHz 同主线程读写）
     nonisolated(unsafe) private static var lastAppliedTickHz: Double = 0.0
 
@@ -810,11 +835,11 @@ enum EngineMain {
             engineLog("[ENGINE] ⚠️ setTickHz(非法定频 \(hz)) 已忽略")
             return
         }
-        let clamped = min(max(hz, 5.0), 120.0)   // 防御性钳制：5~120Hz 合理区间
+        engineTickHz = min(max(hz, 5.0), 120.0)
+        let clamped = isStandby ? 5.0 : engineTickHz
         if lastAppliedTickHz > 0, abs(lastAppliedTickHz - clamped) < 0.01 {
             return   // 没变，不重排（避免重复 config 抖动调度）
         }
-        engineTickHz = clamped
         // ── deadline 用「now + 一个完整周期」，**不用 .now()** ──
         //
         // 【为什么】Lead 实测（2026-10-11，Swift 实验）直接对 running timer 调
@@ -836,7 +861,7 @@ enum EngineMain {
                                repeating: 1.0 / clamped,
                                leeway: .nanoseconds(0))
         lastAppliedTickHz = clamped
-        engineLog("[ENGINE] tick 频率 → \(Int(clamped.rounded()))Hz（perceptionMode 档位切换，"
+        engineLog("[ENGINE] tick 频率 → \(Int(clamped.rounded()))Hz（standby=\(isStandby)，"
                   + "首帧延后一个周期以消除 0ms 双触发）")
     }
 
@@ -1156,10 +1181,6 @@ enum EngineMain {
                       + "ax=\(axOK) 按设计放宽（本模式不注入按键）")
         }
 
-        // ── Game Mode 对抗（持久战）：静音音频 + 每 3s 重新主张 ──
-        // 引擎进程是跑检测的那个，最需要 audible 维度与持续重主张
-        GameModeDefender.shared.start()
-
         // ── 3. 防冻结 ──
         let napToken = ProcessInfo.processInfo.beginActivity(
             options: [.latencyCritical, .userInteractive, .idleSystemSleepDisabled],
@@ -1241,8 +1262,9 @@ enum EngineMain {
 
         // ── 7. DriveState 闭环 + 15Hz tick（照搬 ContentView 驱动方式）──
         MainActor.assumeIsolated {
+            GameModeDefender.shared.enable()
             EngineGlobals.state = DriveState()
-            // 标记本 DriveState 活在引擎进程：本进程无 run loop（dispatchMain），
+            // 引擎的主 RunLoop 只服务后台队列，不跑 NSApplication 事件循环，
             // 收不到 NSEvent → 录制按键必须用 UI 转发的 remoteKeyMask。
             EngineGlobals.state?.isEngineHost = true
             EngineGlobals.shm = shm
@@ -1285,8 +1307,8 @@ enum EngineMain {
         }
         engineLog("[ENGINE] DriveState 已创建")
 
-        let tickQueue = DispatchQueue(label: "aurora.engine.tick", qos: .userInteractive)
-        let tickTimer = DispatchSource.makeTimerSource(queue: tickQueue)
+        // 两个定时源的工作都属于 MainActor，直接投递，避免唤醒工作池再中转。
+        let tickTimer = DispatchSource.makeTimerSource(queue: .main)
         // ⚠️ task-93（2026-10-11）：初始频率取 `engineTickHz`（默认 **15Hz**），
         //   之后由 `setTickHz(_:)` 按 `perceptionMode` 档位动态重调度：
         //     "ayolom" → 15Hz ／ "legacy" → 15Hz
@@ -1299,7 +1321,7 @@ enum EngineMain {
                            repeating: 1.0 / EngineMain.engineTickHz,
                            leeway: .nanoseconds(0))
         tickTimer.setEventHandler {
-            DispatchQueue.main.async {
+            autoreleasepool {
                 MainActor.assumeIsolated {
                     EngineMain.tickOnce()
                 }
@@ -1311,14 +1333,14 @@ enum EngineMain {
         // 必须在 resume 之后置位（此前 timer 尚未运行，回显 0 会让 UI 误判"没在 tick"）。
         MainActor.assumeIsolated {
             EngineMain.noteInitialTickHz(EngineMain.engineTickHz)
+            EngineMain.watchActivity()
         }
 
         // ── 8. 心跳（1Hz）──
-        let hbQueue = DispatchQueue(label: "aurora.engine.heartbeat")
-        let hbTimer = DispatchSource.makeTimerSource(queue: hbQueue)
+        let hbTimer = DispatchSource.makeTimerSource(queue: .main)
         hbTimer.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(50))
         hbTimer.setEventHandler {
-            DispatchQueue.main.async {
+            autoreleasepool {
                 MainActor.assumeIsolated {
                     if EngineGlobals.shutdownRequested {
                         EngineMain.performShutdown(reason: "tick-detected")
@@ -1422,7 +1444,9 @@ enum EngineMain {
         //      「已生效频率」，见 noteInitialTickHz 与 setTickHz）。
         let tickNowHz = lastAppliedTickHz > 0 ? lastAppliedTickHz : engineTickHz
         engineLog("[ENGINE] 就绪（tick \(Int(tickNowHz.rounded()))Hz / 心跳 1Hz / socket / shm）")
-        dispatchMain()   // 永不返回
+        // 保留进程的主线程来排空主队列；socket 和信号仍在各自的后台队列。
+        RunLoop.main.run()
+        dispatchMain()   // RunLoop 意外返回时仍服务现有 dispatch 源
     }
 
     // MARK: - 定时器句柄（必须持有）
@@ -1458,7 +1482,7 @@ enum EngineMain {
         //   应急期间整个函数直接 return，连 setCaptureHz 都不碰。
         //   ⟹ 两层防线：① applyPerceptionMode 的 guard（预防）② 本处每帧检测（兜底）
         let wantHz = EmergencyTakeover.shared.effectiveTickHz
-        if abs(wantHz - EngineMain.currentTickHz) > 0.01 {
+        if abs(wantHz - EngineMain.engineTickHz) > 0.01 {
             EngineMain.setTickHz(wantHz)
         }
 
@@ -1677,7 +1701,7 @@ enum EngineMain {
         // 【为什么是每 3 帧】tick 基准 15Hz，÷3 = 5Hz。用固定相位（% 3）而不是
         //   时间戳判断，避免浮点抖动；`pointerPhase` 每帧自增、进位自然回绕。
         EngineGlobals.pointerPhase &+= 1
-        if EngineGlobals.pointerPhase % 3 == 0, let socket = EngineGlobals.socket {
+        if isStandby || EngineGlobals.pointerPhase % 3 == 0, let socket = EngineGlobals.socket {
             let heading = st.bodyHeadingDeg.map { String(format: "%.1f", $0) } ?? "null"
             let conf = String(format: "%.3f", st.bodyHeadingConf)
             socket.send("{\"type\":\"pointer\",\"heading\":\(heading),\"conf\":\(conf)}")
@@ -2169,6 +2193,23 @@ enum EngineMain {
             // 定位方式（UI 决策）：引擎侧 DriveState.tick 据此驱动视觉/网络定位。
             let cPositioningMode = (obj["positioningMode"] as? String)
                 .flatMap(PositioningMode.init(rawValue:))
+            // 网络定位的最后一次有效坐标（UI 进程持有，引擎进程拿不到 pcap 结果）。
+            //
+            // 【为什么必须经 IPC 传】网络抓包只跑在 UI 进程（`runNetworkLocateStep`
+            //   由 MissionConsole 的 10Hz 定时器驱动），而视觉兜底管线跑在**引擎进程**
+            //   （`EngineGlobals.state?.captureEngine.onMinimapFrame` → offerMinimapFrame）。
+            //   不给这两个数，引擎侧 `seedVisualHintFromNetwork` 永远拿不到起点，
+            //   接管首帧就必然退化成 ~330ms 的全图搜索（MapLocBridge.swift:10）。
+            //
+            // 【语义】= "切换瞬间的局部搜索起点"，不是权威坐标：
+            //   游戏 15s 才一个包，这个值最多滞后约 15s，车可能已移动几个车身。
+            //   引擎侧只用它当 hint 窗口中心，搜不到会自己退回全图（现成路径）。
+            //   UI 传 0（从未锁定过）→ 引擎侧按"无起点"处理，走全图。
+            let cNetworkX = obj["networkX"] as? Double
+            let cNetworkY = obj["networkY"] as? Double
+            let cNetworkScore = obj["networkScore"] as? Double
+            let cNetworkMode = obj["networkMode"] as? String
+            let cVisualFallback = obj["visualFallback"] as? Bool
             let cExpert = obj["expert"] as? Bool
             let cGlyph = obj["glyph"] as? Bool
             let cThresh = obj["degradeThreshold"] as? Double
@@ -2176,8 +2217,8 @@ enum EngineMain {
             let cRoadCondition = (obj["roadCondition"] as? String).flatMap(RoadCondition.init(rawValue:))
             let cAutoSpeed = obj["autoSpeedEnabled"] as? Bool
             let cLimitSource = (obj["unlimitedSource"] as? String).flatMap(SpeedLimitSource.init(rawValue:))
-            // V3 原生按键位掩码（UI 进程采样物理键盘后转发）。引擎进程无 run loop
-            // （dispatchMain）→ 本进程 KeyboardMonitor 收不到 NSEvent，只能用这个。
+            // V3 原生按键位掩码（UI 进程采样物理键盘后转发）。引擎没有 AppKit 事件循环
+            // → 本进程 KeyboardMonitor 收不到 NSEvent，只能用这个。
             let cKeyMask = obj["keyMask"] as? Int
             // ── ET-5：应急接管「用户接管让位」信号（2026-10-12，task-111）──
             //
@@ -2222,7 +2263,7 @@ enum EngineMain {
                     if let v = cPositioningMode { st.applyPositioningMode(v) }
                     if let v = cExpert { st.expertMode = v }
                     // V3 按键掩码：UI 进程采样物理键盘后转发。
-                    // 本进程（引擎）无 run loop → KeyboardMonitor 收不到 NSEvent，
+                    // 本进程（引擎）没有 AppKit 事件循环 → KeyboardMonitor 收不到 NSEvent，
                     // 录制时的按键标签只能靠这个值，否则整场 8 列全为 0。
                     if let v = cKeyMask { st.remoteKeyMask = v }
                     if let v = cGlyph { st.glyphMode = v }
@@ -2284,6 +2325,13 @@ enum EngineMain {
                     // ET-5：takeover 也纳入回显（UI 可据此确认引擎真的收到了让位信号）
                     if let keys = cPhysicalKeys { applied["physicalKeys"] = keys.sorted() }
                     if let v = cTakeover { applied["takeover"] = v }
+                    // 网络定位快照：UI 的"切换起点"下发到引擎侧 DriveState，
+                    // 供 seedVisualHintFromNetwork 在接管瞬间种 hint（省一次全图搜索）。
+                    if let v = cNetworkMode { st.networkLocateMode = v; applied["networkMode"] = v }
+                    if let v = cNetworkX { st.networkLocateX = v }
+                    if let v = cNetworkY { st.networkLocateY = v }
+                    if let v = cNetworkScore { st.networkLocateScore = v }
+                    if let v = cVisualFallback { st.visualFallbackActive = v }
                     // 按键掩码回显：录出来按键全 0 时，UI 侧可据此区分
                     // 「UI 没采到键」与「引擎没收到转发」两种原因。
                     if let v = cKeyMask { applied["keyMask"] = v }
