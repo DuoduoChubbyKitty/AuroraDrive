@@ -572,6 +572,24 @@ final class OnlineTrainingRuntime: @unchecked Sendable {
         var laneOffset: Double
         var laneMeasurement: TrainingLaneMeasurement? = nil
         var manualStop: Bool     // 本帧是否处于人工介入/危险（作为 episode 硬终止边界）
+
+        /// 【可选】外部碰撞观测（2026-11-26 新增，Anomaly 后端接入点）。
+        ///
+        /// 语义三态，**必须严格区分**：
+        ///   · `nil`        —— 没有外部观测（未开 Anomaly / ESP 通道未连 / 本帧读不到）。
+        ///                     此时**保持改动前的行为**：用「按油门但速度骤降」推断
+        ///                     （见 `process()` 里的 collisionDetected）。
+        ///   · `.some(true)` —— 外部后端明确报告本帧发生碰撞（读到了游戏内的碰撞/
+        ///                     速度突变信号）。此时**直接采用**，不再推断。
+        ///   · `.some(false)` —— 外部后端明确报告「没撞」。此时**抑制**速度骤降推断。
+        ///                     为什么这一态重要：过弯断崖式掉速（正常驾驶行为）会被
+        ///                     推断器误判成碰撞，产生错误惩罚；有可靠观测时应当覆盖它。
+        ///
+        /// 为什么做成可选而不是改 `collision: Bool`：现有调用点与全部自检
+        /// （`OnlineTrainerSelfTest` 里几十处 `collision: false`）都依赖原字段，
+        /// 改类型会扩散到所有测试；且「没有观测」和「观测到没有」在奖励口径上
+        /// 必须不同 —— 用 Bool 无法表达。
+        var externalCollision: Bool? = nil
     }
 
     /// 用「本帧画面」驱动一次训练。调用方保证 cg 是本帧鲜活画面。
@@ -718,11 +736,21 @@ final class OnlineTrainingRuntime: @unchecked Sendable {
         let sample = trainer.sampleAction(stateToken: token)
         prevHorizontalClass = sample.hClass
 
-        // ── 碰撞推断（按油门但速度骤降）：用**上一帧**实际派发的动作判，
+        // ── 碰撞判定：**外部观测优先，速度骤降推断降级**（2026-11-26）
+        //
+        // 降级路径（原行为，逐字保留）：用**上一帧**实际派发的动作判，
         //    即"我这一帧踩着的油门"与"这一帧速度读数"的因果对齐。
         //    上一帧油门(vClass==0) + 上一帧速度≥100 + 本帧速度比上帧掉 >30km/h → 撞了。
-        let prevAction = lastDispatchedActionValue
+        //
+        // 升级路径：Anomaly 后端（注入游戏进程，能读 UE5 的碰撞/速度信号）
+        //    通过 EspIpc 送来 `externalCollision`。它比推断可靠 —— 推断会把
+        //    「高速过弯的断崖掉速」误判成碰撞，进而发出错误的 -5 惩罚。
+        //    故：有观测就用观测（true 直接采信，false 明确抑制推断）；
+        //        没有观测（nil）就回落到推断，行为与改动前完全一致。
+        //    ⚠️ 这段是**唯一**的碰撞口径，改奖励口径时不要绕开它。
         let collisionDetected: Bool = {
+            if let external = signals.externalCollision { return external }
+            let prevAction = lastDispatchedActionValue
             guard let prevAction, prevAction.vClass == 0 else { return false }
             guard previousFrameSpeedValid, signals.speedValid,
                   previousFrameSpeedKmh >= RewardConfig.collisionMinPrevSpeedKmh else { return false }
