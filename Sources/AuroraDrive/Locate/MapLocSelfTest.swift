@@ -103,6 +103,40 @@ func runMapLocSelfTest() -> Int32 {
         check("track 性能 <7ms", false, "global 未命中，跳过")
     }
 
+    // ── 网络坐标当首帧 hint（2026-11-25 兜底切换路径）──
+    // 场景：网络定位刚断，视觉接管。此时视觉没有任何历史，唯一可用信息是
+    // 网络最后坐标。这里用"真值 + 一个偏移"模拟网络坐标（实际会有几秒滞后、
+    // 车已移动），验证三件事：
+    //   ① 局部窗口能命中（哪怕起点有偏差）
+    //   ② 结果与全图搜索一致（坐标不因 hint 而偏）
+    //   ③ 耗时为 track 级（ms），与 global 的 ~330ms 数量级不同
+    if global.found {
+        let t0 = DispatchTime.now()
+        let viaGlobal = locator.globalLocate(minimap: tplImage)
+        let globalMs = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1_000_000
+
+        // 模拟网络坐标：滞后导致的偏差（按实战 15s 内可能移动几十~几百像素）。
+        let netHint = (x: global.x + 120, y: global.y - 80)
+        let t1 = DispatchTime.now()
+        let viaHint = locator.track(minimap: tplImage, hint: netHint, window: 400)
+        let hintMs = Double(DispatchTime.now().uptimeNanoseconds - t1.uptimeNanoseconds) / 1_000_000
+
+        check("网络 hint 冷启动命中", viaHint.found,
+              "found=\(viaHint.found) score=\(String(format: "%.4f", viaHint.score))")
+        check("网络 hint 结果与全图一致",
+              viaHint.found && abs(viaHint.x - viaGlobal.x) <= 20 && abs(viaHint.y - viaGlobal.y) <= 20,
+              "hint=(\(Int(viaHint.x)),\(Int(viaHint.y))) global=(\(Int(viaGlobal.x)),\(Int(viaGlobal.y)))")
+        check("网络 hint 比全图快一个数量级",
+              hintMs < globalMs / 10,
+              "hint=\(String(format: "%.2f", hintMs))ms  global=\(String(format: "%.0f", globalMs))ms")
+        print("     · 实测对比：hint \(String(format: "%.2f", hintMs))ms vs global \(String(format: "%.0f", globalMs))ms"
+              + "（省 \(String(format: "%.0f", globalMs - hintMs))ms）")
+    } else {
+        check("网络 hint 冷启动命中", false, "global 未命中，跳过")
+        check("网络 hint 结果与全图一致", false, "global 未命中，跳过")
+        check("网络 hint 比全图快一个数量级", false, "global 未命中，跳过")
+    }
+
     // ── 自动标定端到端（圆形检测 → 多帧收敛 → ROI → 定位闭环）──
     if let regionImage = CGImageSourceCreateWithURL(
             URL(fileURLWithPath: "/tmp/swift_selftest_region.png") as CFURL, nil)
