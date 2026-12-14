@@ -1,0 +1,13 @@
+# Anomaly.Core.dylib 的导出白名单
+#
+# 为什么需要：dylib 默认导出所有非静态符号（实测 1084 个 C++ 符号）。
+# 注入游戏进程时这会带来两类风险：
+#   1. 符号冲突——游戏或其它注入库已有同名符号时，dyld 的绑定结果不确定；
+#   2. 内部实现暴露——win32_compat 的 HandleReaper 之类内部结构被外部可见。
+#
+# 只导出 SDK 契约里的 C ABI 入口。插件通过 host 结构体拿函数指针，不依赖
+# 从 Core 的符号表里 dlsym，因此收窄导出不影响插件。
+_AnomalyStart
+_AnomalyRequestStop
+_AnomalyGetState
+_AnomalyWaitForStop

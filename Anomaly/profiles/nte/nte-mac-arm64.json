@@ -1,0 +1,759 @@
+{
+ "schemaVersion": 1,
+ "game": "nte",
+ "symbols": {
+  "ue5.GObjects": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "16 BB 08 B0 D6 82 2D 91 C9 26 40 B9 3F 01 08 6B 0D 01 00 54 09 3D 00 12 CA 0A 40 F9 08 FD 4D D3",
+   "resolve": {
+    "kind": "direct",
+    "addend": 292949160
+   },
+   "validators": [
+    "address-in-module",
+    "readable",
+    "object-registry-v1"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.objects",
+    "anomaly.ue5.functions"
+   ]
+  },
+  "ue5.GWorld": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "68 AB 07 B0 08 C1 22 91 19 01 40 F9 09 23 40 A9 E9 A3 02 A9 88 00 00 B4 08 21 00 91 29 00 80 52",
+   "resolve": {
+    "kind": "direct",
+    "addend": 257346424
+   },
+   "validators": [
+    "address-in-module",
+    "readable",
+    "world-shape-v1"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.world",
+    "anomaly.ue5.actors"
+   ]
+  },
+  "ue5.FNamePool": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "C0 C6 08 B0 00 00 3E 91 AD 05 00 94 28 00 80 52 88 B6 3C 39 C0 C6 08 B0 00 00 3E 91 E1 03 13 AA",
+   "resolve": {
+    "kind": "direct",
+    "addend": 294491408
+   },
+   "validators": [
+    "address-in-module",
+    "readable",
+    "name-pool-v1"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.names",
+    "anomaly.ue5.actors",
+    "anomaly.ue5.functions"
+   ]
+  },
+  "ue5.GEngine": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "F5 CC B2 97 B6 1E 40 F9 A8 12 40 F9 1F 01 00 F1 08 05 88 9A A8 12 00 F9 C8 11 08 F0 08 A1 29 91",
+   "resolve": {
+    "kind": "direct",
+    "addend": 270776948
+   },
+   "validators": [
+    "address-in-module",
+    "readable"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.framework"
+   ]
+  },
+  "ue5.GFrameCounter": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "48 CD 08 F0 08 21 14 91 08 01 40 F9 A9 C6 08 D0 2A 21 45 F9 34 D5 08 90 94 02 3B 91 1F 01 0A EB",
+   "resolve": {
+    "kind": "direct",
+    "addend": 295351444
+   },
+   "validators": [
+    "address-in-module",
+    "readable"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.framework"
+   ]
+  },
+  "ue5.GameTick": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "FF 03 04 D1 E9 23 09 6D FC 6F 0A A9 FA 67 0B A9 F8 5F 0C A9 F6 57 0D A9 F4 4F 0E A9 FD 7B 0F A9 FD C3 03 91 F5 03 01 AA 08 40 20 1E F3 03 00 AA",
+   "resolve": {
+    "kind": "direct"
+   },
+   "validators": [
+    "address-in-module",
+    "executable",
+    "tick-anchor-v1"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.actors",
+    "anomaly.ue5.functions",
+    "anomaly.ue5.world"
+   ]
+  },
+  "ue5.ProcessEvent": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "FC 6F BA A9 FA 67 01 A9 F8 5F 02 A9 F6 57 03 A9 F4 4F 04 A9 FD 7B 05 A9 FD 43 01 91 FF 03 03 D1 ?? ?? ?? ?? ?? ?? ?? ?? 08 01 40 F9 A8 83 1A F8 08 08 40 B9",
+   "resolve": {
+    "kind": "direct"
+   },
+   "validators": [
+    "address-in-module",
+    "executable"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.framework"
+   ]
+  },
+  "ue5.AActorProcessEvent": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "F6 57 BD A9 F4 4F 01 A9 FD 7B 02 A9 FD 83 00 91 28 C4 42 39 68 00 10 37 28 68 40 B9 28 07 00 34 ?? ?? ?? ?? ?? ?? ?? ?? 14 01 40 39 08 08 40 B9",
+   "resolve": {
+    "kind": "direct"
+   },
+   "validators": [
+    "address-in-module",
+    "executable"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.framework"
+   ]
+  },
+  "ue5.StaticFindObject": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "F8 5F BC A9 F6 57 01 A9 F4 4F 02 A9 FD 7B 03 A9 FD C3 00 91 FF C3 10 D1 F3 03 03 AA",
+   "resolve": {
+    "kind": "direct"
+   },
+   "validators": [
+    "address-in-module",
+    "executable"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.assets",
+    "anomaly.ue5.objects"
+   ]
+  },
+  "ue5.AssetRegistry.GetDerivedClassNames": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "00 A0 00 D1 ?? ?? ?? ?? FF C3 01 D1 F6 57 04 A9 F4 4F 05 A9 FD 7B 06 A9 FD 83 01 91 F4 03 01 AA F3 03 00 AA 28 BD 06 F0",
+   "resolve": {
+    "kind": "direct"
+   },
+   "validators": [
+    "address-in-module",
+    "executable"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.assets"
+   ]
+  },
+  "ue5.FMemory.Free": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "F4 4F BE A9 FD 7B 01 A9 FD 43 00 91 80 01 00 B4 F3 03 00 AA 34 CD 08 B0",
+   "resolve": {
+    "kind": "direct"
+   },
+   "validators": [
+    "address-in-module",
+    "executable"
+   ],
+   "requiredBy": [
+    "anomaly.ue5.assets"
+   ]
+  },
+  "nte.HTAbilityCharacter.BroadcastCharacterOnDamaged": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "FF C3 07 D1 FC 6F 19 A9 FA 67 1A A9 F8 5F 1B A9 F6 57 1C A9 F4 4F 1D A9 FD 7B 1E A9 FD 83 07 91 F4 03 04 AA F5 03 03 AA F6 03 02 AA F7 03 01 AA",
+   "resolve": {
+    "kind": "direct"
+   },
+   "validators": [
+    "address-in-module",
+    "readable",
+    "executable"
+   ],
+   "requiredBy": [
+    "anomaly.nte.combat"
+   ]
+  },
+  "nte.ClientIgnoreGameAndUiInput": {
+   "module": "\u5f02\u73af",
+   "section": ".text",
+   "pattern": "F6 57 BD A9 F4 4F 01 A9 FD 7B 02 A9 FD 83 00 91",
+   "resolve": {
+    "kind": "direct"
+   },
+   "validators": [
+    "address-in-module",
+    "executable"
+   ],
+   "requiredBy": [
+    "anomaly.nte.navigation"
+   ]
+  }
+ },
+ "features": {
+  "ue5.framework": [
+   "ue5.GEngine",
+   "ue5.GFrameCounter"
+  ],
+  "ue5.world": [
+   "ue5.GWorld",
+   "ue5.GameTick"
+  ],
+  "ue5.names": [
+   "ue5.FNamePool"
+  ],
+  "ue5.objects": [
+   "ue5.GObjects",
+   "ue5.GameTick"
+  ],
+  "ue5.actors": [
+   "ue5.GWorld",
+   "ue5.GameTick",
+   "ue5.FNamePool"
+  ],
+  "ue5.functions": [
+   "ue5.GObjects",
+   "ue5.GameTick",
+   "ue5.FNamePool"
+  ],
+  "ue5.streaming-source": [
+   "ue5.GWorld",
+   "ue5.GameTick"
+  ],
+  "nte.player": [
+   "ue5.GWorld",
+   "ue5.GameTick"
+  ],
+  "nte.navigation": [
+   "ue5.GWorld",
+   "ue5.GameTick",
+   "ue5.FNamePool",
+   "ue5.GObjects",
+   "ue5.ProcessEvent",
+   "nte.ClientIgnoreGameAndUiInput"
+  ],
+  "nte.entities": [
+   "ue5.GWorld",
+   "ue5.GameTick",
+   "ue5.FNamePool"
+  ],
+  "nte.player-teleport": [
+   "ue5.GWorld",
+   "ue5.GameTick",
+   "ue5.FNamePool",
+   "ue5.GObjects"
+  ],
+  "nte.session": [
+   "ue5.GWorld",
+   "ue5.GameTick"
+  ],
+  "ue5.ahud": [
+   "ue5.ProcessEvent"
+  ],
+  "ue5.process-event": [
+   "ue5.ProcessEvent"
+  ],
+  "ue5.actor-process-event": [
+   "ue5.AActorProcessEvent"
+  ],
+  "nte.pickup": [
+   "ue5.GWorld",
+   "ue5.GameTick",
+   "ue5.FNamePool",
+   "ue5.GObjects",
+   "ue5.ProcessEvent"
+  ],
+  "nte.skills": [
+   "ue5.GWorld",
+   "ue5.GameTick",
+   "ue5.FNamePool",
+   "ue5.GObjects"
+  ],
+  "nte.skill-invocation": [
+   "ue5.GWorld",
+   "ue5.GameTick",
+   "ue5.FNamePool",
+   "ue5.GObjects"
+  ],
+  "nte.map-landmarks": [
+   "ue5.GameTick",
+   "ue5.FNamePool",
+   "ue5.GObjects",
+   "ue5.ProcessEvent",
+   "ue5.StaticFindObject"
+  ],
+  "ue5.object-find": [
+   "ue5.StaticFindObject"
+  ],
+  "ue5.assets": [
+   "ue5.AssetRegistry.GetDerivedClassNames",
+   "ue5.FMemory.Free"
+  ],
+  "nte.combat": [
+   "ue5.GWorld",
+   "ue5.GameTick",
+   "ue5.FNamePool",
+   "ue5.GObjects",
+   "nte.HTAbilityCharacter.BroadcastCharacterOnDamaged"
+  ],
+  "nte.ui-buttons": [
+   "ue5.GameTick",
+   "ue5.FNamePool",
+   "ue5.GObjects",
+   "ue5.StaticFindObject",
+   "ue5.ProcessEvent"
+  ]
+ },
+ "featureLayoutValidators": {
+  "ue5.actors": [
+   "ue5-actors-reflection-v1"
+  ],
+  "ue5.functions": [
+   "ue5-functions-reflection-v1"
+  ],
+  "ue5.streaming-source": [
+   "ue5-streaming-source-layout-v1"
+  ],
+  "nte.player": [
+   "nte-player-layout-v1"
+  ],
+  "nte.navigation": [
+   "nte-navigation-layout-v1",
+   "nte-navigation-input-abi-v1"
+  ],
+  "nte.entities": [
+   "nte-entities-layout-v2"
+  ],
+  "nte.player-teleport": [
+   "nte-player-teleport-layout-v1"
+  ],
+  "ue5.ahud": [
+   "ue5-ahud-reflection-v1"
+  ],
+  "ue5.process-event": [
+   "ue5-process-event-abi-v1"
+  ],
+  "ue5.actor-process-event": [
+   "ue5-actor-process-event-abi-v1"
+  ],
+  "nte.pickup": [
+   "nte-pickup-layout-v1"
+  ],
+  "nte.skills": [
+   "nte-skills-layout-v1"
+  ],
+  "nte.skill-invocation": [
+   "nte-skill-invocation-v1"
+  ],
+  "nte.map-landmarks": [
+   "nte-map-landmarks-layout-v1"
+  ],
+  "ue5.object-find": [
+   "ue5-static-find-object-abi-v1"
+  ],
+  "ue5.assets": [
+   "ue5-assets-abi-v1"
+  ],
+  "nte.combat": [
+   "nte-combat-reflection-v1"
+  ],
+  "nte.ui-buttons": [
+   "nte-ui-buttons-layout-v1"
+  ]
+ },
+ "featureDependencies": {
+  "ue5.actors": [
+   "ue5.world",
+   "ue5.names"
+  ],
+  "ue5.functions": [
+   "ue5.objects",
+   "ue5.names"
+  ],
+  "ue5.streaming-source": [
+   "nte.player"
+  ],
+  "nte.entities": [
+   "ue5.names"
+  ],
+  "nte.player-teleport": [
+   "nte.player",
+   "ue5.names",
+   "ue5.objects",
+   "ue5.process-event"
+  ],
+  "nte.navigation": [
+   "nte.player",
+   "ue5.names",
+   "ue5.objects",
+   "ue5.process-event"
+  ],
+  "ue5.ahud": [
+   "ue5.functions",
+   "ue5.process-event"
+  ],
+  "ue5.actor-process-event": [
+   "ue5.process-event"
+  ],
+  "nte.pickup": [
+   "nte.player",
+   "nte.entities",
+   "ue5.names",
+   "ue5.objects",
+   "ue5.process-event"
+  ],
+  "nte.skills": [
+   "nte.player",
+   "ue5.names",
+   "ue5.objects",
+   "ue5.process-event"
+  ],
+  "nte.skill-invocation": [
+   "nte.skills",
+   "ue5.process-event"
+  ],
+  "nte.map-landmarks": [
+   "nte.player",
+   "ue5.names",
+   "ue5.objects",
+   "ue5.object-find",
+   "ue5.process-event"
+  ],
+  "ue5.object-find": [
+   "ue5.objects"
+  ],
+  "ue5.assets": [
+   "ue5.names",
+   "ue5.object-find",
+   "ue5.process-event"
+  ],
+  "nte.combat": [
+   "nte.player",
+   "ue5.names",
+   "ue5.objects",
+   "ue5.process-event"
+  ],
+  "nte.ui-buttons": [
+   "ue5.names",
+   "ue5.objects",
+   "ue5.object-find",
+   "ue5.process-event"
+  ]
+ },
+ "optionalFeatures": [
+  "ue5.process-event",
+  "ue5.actor-process-event",
+  "ue5.streaming-source",
+  "nte.player-teleport",
+  "ue5.ahud",
+  "nte.session",
+  "nte.pickup",
+  "nte.skills",
+  "nte.skill-invocation",
+  "nte.map-landmarks",
+  "ue5.object-find",
+  "ue5.assets",
+  "nte.combat",
+  "nte.ui-buttons",
+  "nte.navigation"
+ ],
+ "layout": {
+  "controller.streamingSourceVtableOffset": 3224,
+  "controller.controlRotation": 832,
+  "controller.getPlayerCharacterVtableOffset": 5408,
+  "character.setCustomIgnoreMoveInputVtableOffset": 4112,
+  "character.setCustomLimitInputVtableOffset": 4168,
+  "world.gameInstance": 752,
+  "world.levels": 656,
+  "entities.maxCount": 32768,
+  "entities.maxLevels": 4096,
+  "gameInstance.localPlayers": 56,
+  "localPlayer.controller": 48,
+  "controller.pawn": 776,
+  "actor.rootComponent": 456,
+  "sceneComponent.location": 280,
+  "sceneComponent.mobility": 244,
+  "sceneComponent.boundsOrigin": 280,
+  "sceneComponent.boundsExtent": 304,
+  "farrayProperty.inner": 120,
+  "fboolProperty.byteMask": 114,
+  "fboolProperty.byteOffset": 113,
+  "fboolProperty.fieldMask": 115,
+  "fboolProperty.fieldSize": 112,
+  "fclassProperty.metaClass": 120,
+  "ffield.class": 8,
+  "ffield.name": 32,
+  "ffield.next": 24,
+  "ffieldClass.name": 0,
+  "fobjectProperty.propertyClass": 112,
+  "fproperty.arrayDim": 44,
+  "fproperty.elementSize": 48,
+  "fproperty.offsetInternal": 68,
+  "fproperty.propertyLinkNext": 72,
+  "fstructProperty.struct": 112,
+  "level.actors": 160,
+  "macos.symbolAnchor.nte.ClientIgnoreGameAndUiInput": 195821084,
+  "macos.symbolAnchor.nte.HTAbilityCharacter.BroadcastCharacterOnDamaged": 156009944,
+  "macos.symbolAnchor.ue5.AActorProcessEvent": 63826176,
+  "macos.symbolAnchor.ue5.AssetRegistry.GetDerivedClassNames": 36331548,
+  "macos.symbolAnchor.ue5.FMemory.Free": 14096868,
+  "macos.symbolAnchor.ue5.FNamePool": 16063088,
+  "macos.symbolAnchor.ue5.GEngine": 39190516,
+  "macos.symbolAnchor.ue5.GFrameCounter": 14110836,
+  "macos.symbolAnchor.ue5.GObjects": 16731832,
+  "macos.symbolAnchor.ue5.GWorld": 52616504,
+  "macos.symbolAnchor.ue5.GameTick": 69381028,
+  "macos.symbolAnchor.ue5.ProcessEvent": 18962732,
+  "macos.symbolAnchor.ue5.StaticFindObject": 19119888,
+  "names.blockBits": 16,
+  "names.blocksOffset": 208,
+  "names.entryStride": 2,
+  "names.headerLengthShift": 6,
+  "object.class": 16,
+  "object.flags": 8,
+  "object.internalIndex": 12,
+  "object.nameOffset": 24,
+  "object.outer": 32,
+  "objects.chunkCountSize": 4,
+  "objects.chunkSize": 65536,
+  "objects.countOffset": 36,
+  "objects.itemStride": 24,
+  "objects.itemsOffset": 16,
+  "objects.maxChunksOffset": 40,
+  "objects.maxCountOffset": 32,
+  "objects.numChunksOffset": 44,
+  "objects.objectOffset": 0,
+  "objects.serialOffset": 16,
+  "ufield.next": 40,
+  "ufunction.execFunction": 216,
+  "ufunction.flags": 176,
+  "ufunction.nativeFlag": 1024,
+  "ufunction.numParms": 180,
+  "ufunction.parmsSize": 182,
+  "ufunction.returnValueOffset": 184,
+  "ustruct.children": 72,
+  "ustruct.propertyLink": 112,
+  "ustruct.superStruct": 64,
+  "world.persistentLevel": 48,
+  "ue5.gameTick.adapterVtableSlot": 98,
+  "ue5.gameTick.rawZtvIndex": 100,
+  "ue5.processEvent.adapterVtableSlot": 77,
+  "ue5.processEvent.rawZtvIndex": 79,
+  "ue5.actorProcessEvent.adapterVtableSlot": 77,
+  "ue5.actorProcessEvent.rawZtvIndex": 79,
+  "ue5.onDamaged.adapterVtableSlot": 376,
+  "ue5.onDamaged.rawZtvIndex": 378,
+  "pickup.actor.interactFinish": 984,
+  "pickup.trigger.numParms": 3,
+  "pickup.trigger.parmsSize": 13,
+  "pickup.trigger.actor": 0,
+  "pickup.trigger.index": 8,
+  "pickup.trigger.onlyClientSide": 12,
+  "pickup.canTry.numParms": 3,
+  "pickup.canTry.parmsSize": 13,
+  "pickup.canTry.controller": 0,
+  "pickup.canTry.index": 8,
+  "pickup.canTry.returnValue": 12,
+  "pickup.entries.numParms": 2,
+  "pickup.entries.parmsSize": 24,
+  "pickup.entries.controller": 0,
+  "pickup.entries.array": 8,
+  "pickup.interactEntryStride": 360,
+  "pickup.interactEntryIndex": 0,
+  "pickup.entries.maximumChoices": 8,
+  "tarray.data": 0,
+  "tarray.num": 8,
+  "tarray.max": 12,
+  "abilitySystem.activatableAbilities": 1032,
+  "abilitySpecContainer.items": 264,
+  "abilitySpec.stride": 240,
+  "abilitySpec.handle": 12,
+  "abilitySpec.ability": 16,
+  "abilitySpec.level": 24,
+  "abilitySpec.inputId": 28,
+  "abilitySpec.activeCount": 40,
+  "abilitySpec.stateBits": 41,
+  "ability.cooldownGameplayEffectClass": 440,
+  "abilitySystem.activeGameplayEffects": 2200,
+  "abilitySystem.tryActivateAbilityStack": 8344,
+  "skills.maxCount": 512,
+  "account.digits": 12,
+  "account.source0.size": 8,
+  "account.source1.size": 8,
+  "account.source2.size": 16,
+  "account.scanBatch": 2048,
+  "assets.pathSize": 16,
+  "assets.setSize": 80,
+  "assets.setElementStride": 24,
+  "assets.setFlags": 16,
+  "assets.setHeapFlags": 32,
+  "assets.setFlagCount": 40,
+  "assets.setFlagCapacity": 44,
+  "assets.setFirstFree": 48,
+  "assets.setFreeCount": 52,
+  "assets.setHeapHash": 64,
+  "assets.setHashSize": 72,
+  "assets.setInlineFlagBits": 128,
+  "assets.derivedClassesVtableSlot": 376,
+  "controller.playerCameraManager": 896,
+  "cameraCachePrivate": 6544,
+  "cameraCachePrivate.pov": 16,
+  "pov.location": 0,
+  "pov.rotation": 24,
+  "pov.fov": 48,
+  "abilityCharacter.abilitySystemComponent": 2368,
+  "abilityCharacter.characterConfigId": 7800,
+  "abilityCharacter.size": 5440,
+  "abilityData.size": 3416,
+  "abilityData.skillDamageDataTable": 1112,
+  "abilitySpawnActor.savedTriggerSkillCDO": 1168,
+  "abilitySpawnActor.size": 1192,
+  "abilitySpawnActor.triggerAbilityHandle": 1160,
+  "abilitySystem.size": 9856,
+  "activeGameplayEffect.replicationId": 0,
+  "activeGameplayEffect.replicationKey": 4,
+  "activeGameplayEffect.size": 864,
+  "activeGameplayEffect.spec": 24,
+  "activeGameplayEffects.arrayReplicationKey": 84,
+  "activeGameplayEffects.items": 304,
+  "activeGameplayEffects.size": 768,
+  "aiCharacter.size": 10528,
+  "buff.duration": 664,
+  "buff.specDef": 0,
+  "buff.stackCount": 668,
+  "buffs.maxCount": 512,
+  "controller.playerState": 720,
+  "damageEvent.damage": 16,
+  "damageEvent.damageGEDef": 312,
+  "damageEvent.damageTags": 328,
+  "damageEvent.size": 368,
+  "damageTextInfo.attacker": 36,
+  "damageTextInfo.basicDamage": 60,
+  "damageTextInfo.combatStatistics": 52,
+  "damageTextInfo.critical": 33,
+  "damageTextInfo.damageType": 32,
+  "damageTextInfo.displayDamage": 28,
+  "damageTextInfo.displayType": 24,
+  "damageTextInfo.finalDamage": 64,
+  "damageTextInfo.headHit": 34,
+  "damageTextInfo.injurySourceName": 52,
+  "damageTextInfo.reactionDisplayType": 69,
+  "damageTextInfo.reactionType": 68,
+  "damageTextInfo.victim": 44,
+  "damageTextInfo.weakUnbalance": 35,
+  "dataTable.rowMap": 48,
+  "dataTable.rowMapData": 0,
+  "dataTable.rowMapElementStride": 24,
+  "dataTable.rowMapFlagsData": 32,
+  "dataTable.rowMapFlagsMax": 44,
+  "dataTable.rowMapFlagsNum": 40,
+  "dataTable.rowMapInlineFlags": 16,
+  "dataTable.rowMapMax": 12,
+  "dataTable.rowMapNum": 8,
+  "dataTable.rowMapNumFree": 52,
+  "dataTable.rowMapRowOffset": 8,
+  "dataTable.size": 176,
+  "fstring.capacity": 12,
+  "fstring.count": 8,
+  "fstring.data": 0,
+  "ftext.textData": 0,
+  "ftextData.textSource": 32,
+  "gameData.abilityDataAsset": 1040,
+  "gameData.characterDataTable": 9224,
+  "gameData.gameplayAbilityTipsDataTable": 3480,
+  "gameData.gameplayEffectTipsDataTable": 3488,
+  "gameData.size": 9600,
+  "gameplayAbilityTips.gameplayAbility": 144,
+  "gameplayAbilityTips.name": 8,
+  "gameplayAbilityTips.size": 184,
+  "gameplayEffect.uiData": 768,
+  "gameplayEffectSpec.def": 0,
+  "gameplayEffectSpec.duration": 80,
+  "gameplayEffectSpec.size": 664,
+  "gameplayEffectSpec.stackCount": 448,
+  "gameplayEffectTips.geParamName": 120,
+  "gameplayEffectTips.name": 8,
+  "gameplayEffectTips.size": 136,
+  "gameplayEffectUIData.description": 40,
+  "monsterData.size": 296,
+  "monsterData.textName": 24,
+  "playerState.roleName": 856,
+  "playerState.size": 53296,
+  "skillDamage.gaName": 24,
+  "skillDamage.size": 120,
+  "uclass.classDefaultObject": 272,
+  "weakObject.index": 0,
+  "weakObject.serial": 4,
+  "gameData.teleportPointDataTable": 416,
+  "dataTable.rowStruct": 40,
+  "dataTable.maxRows": 126,
+  "teleportPoint.belongsLevel": 8,
+  "teleportPoint.floor": 40,
+  "teleportPoint.transformTranslation": 96,
+  "teleportPoint.type": 184,
+  "teleportPoint.canTeleport": 216,
+  "teleportPoint.overrideTransform": 217,
+  "teleportPoint.overrideTranslation": 256,
+  "widget.slot": 48,
+  "widget.flags": 217,
+  "widget.enabledMask": 4,
+  "widget.visibility": 220,
+  "widget.renderOpacity": 224,
+  "panelSlot.parent": 40,
+  "widgetTree.rootWidget": 48,
+  "panelWidget.slots": 360,
+  "widgetSwitcher.activeWidgetIndex": 380,
+  "button.onPressed": 1352,
+  "button.onReleased": 1368,
+  "button.onClicked": 1336,
+  "scriptDelegate.stride": 16,
+  "scriptDelegate.objectIndex": 0,
+  "scriptDelegate.serial": 4,
+  "scriptDelegate.functionName": 8,
+  "commonButton.lockedByte": 1128,
+  "commonButton.lockedMask": 2,
+  "activatableWidget.isModal": 898,
+  "activatableWidget.isActive": 992,
+  "activatableContainer.widgetList": 400,
+  "activatableContainer.displayedWidget": 416,
+  "htuiButton.buttonText": 5968,
+  "htuiButton.pressedFlag": 6129,
+  "htuiButton.lastClickTicks": 6208,
+  "htuiBase.isClosing": 1554,
+  "htuiBase.pauseGame": 1803,
+  "htuiBase.hideMainForm": 1869,
+  "htuiBase.inputConfig": 3638,
+  "htuiBase.inputConfigMenu": 3,
+  "checkBox.onCheckStateChanged": 2792,
+  "textBlock.text": 392,
+  "htuiRadioBox.radioBox": 4944,
+  "htuiRadioBox.radioText": 4952,
+  "htuiRadioBox.blockButton": 4960,
+  "htuiListItem.clickButton": 1608
+ }
+}

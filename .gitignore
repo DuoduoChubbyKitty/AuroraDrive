@@ -21,6 +21,10 @@ backups/
 #   66MB 的删除备份一度要进 `git add -A`。连同模型备份目录一起显式挡住。
 .backups/
 .agents/
+# Anomaly 子目录的 .agents/ 是它自己的架构与工具规范（AGENTS.md 直接引用），
+# 不能套用主仓库这条规则。
+!/Anomaly/.agents/
+!/Anomaly/.agents/**
 models/_backup_*/
 models/*.old_*/
 models/*.old_fp16_*/
@@ -221,8 +225,10 @@ src_backup_*/
 # AuroraDrive.app 构建产物（原规则只写了 AuroraDriveUI.app/，改名后失效）
 AuroraDrive.app/
 
-# 2026-12-14：Anomaly 是独立 git 仓库（7.5G），不得作为主仓库内容提交
-/Anomaly/
+# Anomaly 子目录的 .local/ 与 build-*/ 由 Anomaly/.gitignore 递归生效；
+# 这里额外兜底，避免并入后误提交本地 fixture 与构建产物。
+/Anomaly/.local/
+/Anomaly/build-macos/
 # 主可执行文件构建产物
 /AuroraDrive
 # 编译产物（保留源码与文档，忽略二进制）

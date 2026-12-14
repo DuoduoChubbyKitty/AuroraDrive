@@ -1,0 +1,208 @@
+name: windows
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+    paths-ignore:
+      - '**/*.md'
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      fixtures:
+        description: Also build the development fixtures and test plugin packages
+        type: boolean
+        default: false
+      announce:
+        description: Test Discord pagination with release notes over 4096 characters (creates no release)
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    # Run workflow with announce=true is a Discord-only test and builds nothing.
+    if: github.event_name != 'workflow_dispatch' || inputs.announce != true
+    permissions:
+      contents: read
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore dependency sources
+        id: dependency-sources
+        uses: actions/cache/restore@v4
+        with:
+          path: .build/windows-vs2022/_deps/*-src
+          key: windows-2022-dependency-sources-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake', 'CMakePresets.json', '.github/workflows/windows.yml') }}
+      - name: Configure
+        shell: pwsh
+        env:
+          # Fixtures and test plugin packages are opt-in; a normal run
+          # builds only the Runtime, Tools and SDK targets.
+          ANOMALY_BUILD_OPTIONAL: ${{ inputs.fixtures == true && 'ON' || 'OFF' }}
+          # Exact source-cache hits can skip both downloading and extracting.
+          ANOMALY_DEPENDENCIES_CACHED: ${{ steps.dependency-sources.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
+        run: |
+          $arguments = @(
+            '--preset', 'windows-vs2022',
+            "-DANOMALY_BUILD_TEST_FIXTURES=$env:ANOMALY_BUILD_OPTIONAL",
+            "-DANOMALY_BUILD_TEST_PLUGINS=$env:ANOMALY_BUILD_OPTIONAL",
+            "-DFETCHCONTENT_FULLY_DISCONNECTED=$env:ANOMALY_DEPENDENCIES_CACHED"
+          )
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $arguments += "-DANOMALY_RELEASE_VERSION=$env:GITHUB_REF_NAME"
+          }
+          cmake @arguments
+      - name: Save dependency sources
+        if: steps.dependency-sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .build/windows-vs2022/_deps/*-src
+          key: ${{ steps.dependency-sources.outputs.cache-primary-key }}
+      - name: Build
+        run: cmake --build --preset windows-relwithdebinfo --parallel
+      - name: Stage CI runtime and tools
+        if: github.ref_type != 'tag'
+        shell: pwsh
+        run: |
+          cmake --install .build/windows-vs2022 --config RelWithDebInfo --prefix .build/ci-artifacts/runtime --component GameRuntime
+          cmake --install .build/windows-vs2022 --config RelWithDebInfo --prefix .build/ci-artifacts/tools --component Tools
+      - name: Stage CI test plugins
+        if: github.ref_type != 'tag' && inputs.fixtures == true
+        shell: pwsh
+        run: |
+          cmake --install .build/windows-vs2022 --config RelWithDebInfo --prefix .build/ci-artifacts/runtime --component TestPlugins
+      - name: Upload CI runtime
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: anomaly-runtime-windows-x64
+          path: .build/ci-artifacts/runtime
+          if-no-files-found: error
+      - name: Upload CI tools
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: anomaly-tools-windows-x64
+          path: .build/ci-artifacts/tools
+          if-no-files-found: error
+      - name: Package runtime, tools and SDK
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: ./tools/package_release.ps1 -BuildDirectory .build/windows-vs2022 -Version ($env:GITHUB_REF_NAME).TrimStart('v') -Configuration RelWithDebInfo
+      - name: Upload release archives
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-archives
+          path: |
+            .build/release/Anomaly-*-runtime.zip
+            .build/release/Anomaly-*-tools.zip
+            .build/release/Anomaly-*-sdk.zip
+          if-no-files-found: error
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      pull-requests: read
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Generate release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: .github/cliff.toml
+          args: -vv --latest --strip header
+        env:
+          OUTPUT: CHANGES.md
+          GITHUB_REPO: ${{ github.repository }}
+      - name: Check release notes
+        shell: pwsh
+        run: |
+          if (!(Test-Path CHANGES.md) -or (Get-Item CHANGES.md).Length -eq 0) {
+            throw 'git-cliff did not generate release notes.'
+          }
+          Get-Content CHANGES.md
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          name: release-archives
+          path: .build/release
+      - name: Attest published archives
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            .build/release/Anomaly-*-runtime.zip
+            .build/release/Anomaly-*-tools.zip
+            .build/release/Anomaly-*-sdk.zip
+      - name: Publish runtime, tools and SDK
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            .build/release/Anomaly-*-runtime.zip
+            .build/release/Anomaly-*-tools.zip
+            .build/release/Anomaly-*-sdk.zip
+          fail_on_unmatched_files: true
+          body_path: CHANGES.md
+      - name: Announce release on Discord
+        uses: actions/github-script@v7
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_RELEASE_NAME: Anomaly ${{ github.ref_name }}
+          DISCORD_RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+        with:
+          script: await require('./.github/scripts/announce-discord.cjs')();
+  discord-test:
+    # Manual "Run workflow" check: send numbered sample notes long enough for
+    # two messages, so page boundaries and the final entry can be checked.
+    if: github.event_name == 'workflow_dispatch' && inputs.announce == true
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Generate long test release notes
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs/promises');
+            const lines = Array.from({ length: 80 }, (_, index) => {
+              const number = String(index + 1).padStart(3, '0');
+              return `- [${number}/080] 这是完整的更新日志条目，用于验证超长日志按整行分段发送，中文和 emoji 😀 保持完整。[END-${number}]`;
+            });
+            const notes = [
+              '## Discord 超长日志分段测试',
+              '',
+              '以下 80 条均有编号和结束标记，请检查分页交界处以及最后一条是否完整。',
+              '',
+              ...lines,
+              '',
+              '**测试结束：应能看到第 080 条及其 [END-080] 标记。**',
+            ].join('\n');
+            await fs.mkdir('.local/discord-test', { recursive: true });
+            await fs.writeFile('.local/discord-test/CHANGES.md', notes, 'utf8');
+            core.info(`Generated ${notes.length} characters with ${lines.length} numbered entries; expect two Discord messages.`);
+      - name: Announce test release on Discord
+        uses: actions/github-script@v7
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_RELEASE_NAME: '[测试] Anomaly ${{ github.ref_name }}'
+          DISCORD_RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/latest
+          DISCORD_CONTENT: '`Discord webhook 测试消息，可忽略`'
+          DISCORD_FOOTER_TITLE: Anomaly (测试)
+        with:
+          script: |
+            const announce = require('./.github/scripts/announce-discord.cjs');
+            process.chdir('.local/discord-test');
+            await announce();

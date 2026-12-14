@@ -1,0 +1,48 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 22,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-vs2022",
+      "displayName": "Windows x64 / Visual Studio 2022",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/.build/windows-vs2022"
+    },
+    {
+      "name": "macos-arm64",
+      "displayName": "macOS arm64",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-macos",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_SYSROOT": "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+        "CMAKE_C_COMPILER": "/Library/Developer/CommandLineTools/usr/bin/clang",
+        "CMAKE_CXX_COMPILER": "/Library/Developer/CommandLineTools/usr/bin/clang++",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0"
+      },
+      "description": "macOS arm64。编译器与 SDK 都显式钉死到 Command Line Tools：本机 xcode-select 指向 /Volumes/项目依赖/Xcode.app（路径含中文，会让 CMake 写配置时转义失败），且 /usr/bin/c++ 是随 DEVELOPER_DIR 漂移的 wrapper——Xcode clang 产出 ABI 标记 B9nqe210106、CLT clang 产出 B9nqe220106，std::string 布局不兼容，混链会在 std::sort 阶段 SIGBUS。钉死绝对路径可让构建结果与 shell 环境无关。 部署目标钉到 14.0：与游戏二进制自身的 minos 一致。不设时 CMake 取 SDK 默认（27.0），产出的 dylib 在低版本 macOS 上会被 dyld 拒绝加载——对「分发给其他玩家」是硬伤。"
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-debug",
+      "configurePreset": "windows-vs2022",
+      "configuration": "Debug"
+    },
+    {
+      "name": "windows-relwithdebinfo",
+      "configurePreset": "windows-vs2022",
+      "configuration": "RelWithDebInfo"
+    },
+    {
+      "name": "macos-arm64",
+      "configurePreset": "macos-arm64"
+    }
+  ]
+}
