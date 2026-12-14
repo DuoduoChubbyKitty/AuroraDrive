@@ -1,0 +1,7 @@
+module ShmBridge {
+    header "shm_bridge.h"
+    // 定位通道写端契约（task-47）。必须在此登记：Swift 侧 `import ShmBridge`
+    // 只看到 modulemap 列出的头，漏登记会导致 `aurora_locate_*` 全部不可见。
+    header "locate_channel.h"
+    export *
+}

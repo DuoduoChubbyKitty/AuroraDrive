@@ -55,6 +55,22 @@ let package = Package(
             name: "AuroraDriveShared",
             path: "Sources/AuroraDriveShared"
         ),
+        // ── POSIX shm_open 的固定参数 C 桥（纯 C，只暴露两个函数）──
+        //
+        // 为什么必须新增这个 target（2026-11-27，实测驱动）：
+        //   Swift 用 `@_silgen_name("shm_open")` 桥接是可编译的，但 **shm_open
+        //   是可变参数函数**，mode_t 在 Swift 里是 UInt16，传参位宽与 C 的
+        //   varargs 提升规则不符 → 创建出的共享内存对象权限恒为 0o0（fstat
+        //   实测），连创建者自己都打不开（EACCES）。
+        //   复现与证据：C 创建→C 读 OK；Swift 创建→C 读 EACCES。
+        //   细节见 Sources/ShmBridge/include/shm_bridge.h 的头注释。
+        // 这是「加了一个 target」而不是改动既有结构：既有 target 一律未动，
+        // 只是新增一个 3 行的 C 包装供 AuroraDrive 依赖。
+        .target(
+            name: "ShmBridge",
+            path: "Sources/ShmBridge",
+            publicHeadersPath: "include"
+        ),
         // ── OpenCV DIS 光流桥（纯 C++，暴露 C 接口）──
         .target(
             name: "OpenCVFlow",
@@ -74,9 +90,29 @@ let package = Package(
             dependencies: ["AuroraDriveShared"],
             path: "Sources/AuroraDriveUserAgent"
         ),
+        // ── 新 UI（液态玻璃）独立模块 ──────────────────────────────
+        // 只负责界面：不接驾驶/定位/训练/Anomaly 等任何其他线。
+        // 数据全部来自模块内 Mock，真实接线点以 `// WIRE:` 注释标注。
+        // 独立 target + 独立预览可执行，主 target sources 白名单不含
+        // Sources/NextUI，因此新 UI 不进入主工程编译、不影响现有界面。
+        .target(
+            name: "AuroraNextUI",
+            path: "Sources/NextUI",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
+        .executableTarget(
+            name: "AuroraNextUIPreview",
+            dependencies: ["AuroraNextUI"],
+            path: "Sources/NextUIPreview",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
         .executableTarget(
             name: "AuroraDrive",
-            dependencies: ["AuroraDriveShared", "OpenCVFlow"],
+            dependencies: ["AuroraDriveShared", "OpenCVFlow", "ShmBridge", "AuroraNextUI"],
             path: ".",
             // ── 目录级白名单（2026-10-04 P5-A7）──
             // 原来这里是 62 条 exclude + 62 条逐文件 sources 的手工清单，
@@ -90,15 +126,18 @@ let package = Package(
             //    它只是告诉 SwiftPM「这些不是本 target 的输入」，避免 path="." 把整个仓库
             //    （含 .build/ 59 万个条目）当 unhandled 文件报出来。
             //    新增顶层目录/文件后请跑 `bash scripts/check-package-sources.sh` 校验完整性。
+            // 2026-11-25 卫生清理：删 30 项磁盘上已不存在的死条目（.dsh-* 工作区残留、
+            //    AuroraDriveUI.bak-* ×10、被整理掉的 desktop-out/ppt/AuroraDrive-项目介绍*
+            //    等——.gitignore:151 记录了那次整理）；唯一保留的缺失项是 build
+            //    （/build/ 在 gitignore，Python 构建工具随时可能重建，防御性保留）；
+            //    新增 .upstream-fetch（上游地图数据抓取缓存，untracked，check-package-sources
+            //    检出 [unhandled]）；去掉与主清单重复的 docs。删掉的条目若再现，
+            //    check-package-sources 会再报 [unhandled]，届时按提示加回即可。
             exclude: [
                 ".DS_Store",
                 ".agent-teams",
                 ".build",
-                ".dsh-computer-use",
-                ".dsh-edit-review-archive.json",
-                ".dsh-edit-review.json",
                 ".dsh-vision-router",
-                ".dsh-workspace-notes",
                 ".git",
                 ".gitignore",
                 ".last-build.log",
@@ -107,47 +146,24 @@ let package = Package(
                 ".swiftpm",
                 ".trae",
                 ".ui-shot.log",
-                ".venv-yolo26",
+                ".upstream-fetch",
                 ".vscode",
                 ".workbuddy",
-                "AuroraDrive-交接文案.md",
-                "AuroraDrive-项目介绍",
-                "AuroraDrive-项目介绍-2",
                 "AuroraDriveUI",
                 "AuroraDriveUI.app",
-                "AuroraDriveUI.bak-20260929-2317",
-                "AuroraDriveUI.bak-before-egoflow-1001-1503",
-                "AuroraDriveUI.bak-before-flowtest-0148",
-                "AuroraDriveUI.bak-before-norecover-1002-1755",
-                "AuroraDriveUI.bak-before-stage5-1001-1415",
-                "AuroraDriveUI.bak_20260927_125623",
-                "AuroraDriveUI.bak_before_ayolom_20261002_215450",
-                "AuroraDriveUI.bak_before_picker_20261002_221158",
-                "AuroraDriveUI.bak_before_wirefix_20261002_224341",
-                "AuroraDriveUI.bak_v2_20260927_140721",
-                "AuroraDriveUI.bak_v3_20260927_235219",
                 "MaaNTE",
                 "NOTICE",
                 "README.en.md",
                 "README.md",
                 "Resources",
                 "__pycache__",
-                "_bak_binaries",
-                "attachments-import",
                 "build",
                 "checkpoints",
                 "data",
                 "default.metallib",
-                "desktop-out",
-                "diag_area",
-                "diag_steps",
                 "docs",
-                "graphflow-out",
-                "iwY1tpok53eCTKn5-grok-workspace",
                 "legacy",
-                "logs",
                 "models",
-                "ppt",
                 "print",
                 "recordings",
                 "run.sh",
@@ -171,8 +187,6 @@ let package = Package(
                 "tools",
                 "verify",
                 "website",
-                "交接文档-异环外置盘.md",
-                "目标模式文档-自动驾驶修复.md",
                 "Sources/AuroraDriveShared",
                 "Sources/AuroraDriveUserAgent",
                 "Vendor/OpenCVFlow",
@@ -194,13 +208,13 @@ let package = Package(
                 "Vendor/MetalGoose/WindowCaptureManager.swift",
                 "Vendor/MetalGoose/Engine/Shaders.metal",
                 "Sources/AuroraDrive/Capture/CaptureEngine.swift.bak-20260930",
-                // 2026-10-18 清理：以下 3 项原未进 exclude，SwiftPM 会遍历它们并报
+                // 2026-10-18 清理：以下条目原未进 exclude，SwiftPM 会遍历它们并报
                 // "found unhandled files" 警告（`scripts/check-package-sources.sh` 检出）。
-                // .agents 是 DSH 技能目录、.backups 是本地备份、docs 是文档库，
-                // 三者都不参与编译，显式排除以避免每次构建刷警告。
+                // .agents 是 DSH 技能目录、.backups 是本地备份，
+                // 二者不参与编译，显式排除以避免每次构建刷警告。
+                // （原第 3 项 docs 与主清单重复登记，2026-11-25 去重——主清单里已有。）
                 ".agents",
                 ".backups",
-                "docs",
             ],
             // 目录级白名单：新增 .swift 自动纳入，不必再登记。
             sources: [
@@ -223,6 +237,17 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedLibrary("pcap")
             ]
+        ),
+        // ── 桥接层最小验证（task-25 验收第 4 条）────────────────────
+        // 【为什么必须是 testTarget】`DriveState` 是 internal 类型，
+        //   只有 `@testable import` 的测试 target 能看见它；主 target 又是
+        //   executableTarget，不能被人依赖，所以"另起一个可执行程序"走不通。
+        // 【为什么可以 @testable 依赖 executableTarget】SwiftPM 允许测试 target
+        //   对可执行 target 做 @testable import（已验证）。
+        .testTarget(
+            name: "NextUIBridgeTests",
+            dependencies: ["AuroraDrive", "AuroraNextUI"],
+            path: "Tests/NextUIBridgeTests"
         )
     ]
 )
