@@ -236,3 +236,17 @@ AuroraDrive.app/
 /esp_tool/esp_publish
 /Probe/*.dylib
 /Probe/esp_test_writer
+
+# ===== 2026-12-14：未跟踪内容分类入库 =====
+# 789MB 模型训练归档，绝不入库
+/第三代自动驾驶模型训练/
+# 验证脚手架的构建产物与运行日志
+/verify/**/build/
+/verify/**/results/
+# 构建戳，每次构建都变
+/AuroraDrive-version.txt
+# DSH 工具审计留痕，与项目无关且含对话片段
+/refusal-audit.md
+# 素材/截图，未确认归属前不入库
+/s2-hub.svg
+/tools/shot1.webp
