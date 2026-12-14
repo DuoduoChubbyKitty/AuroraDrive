@@ -322,7 +322,7 @@ final class SpeedOCRReader {
     private static let modelLoadSerial = DispatchQueue(label: "com.aurora.speedocr.modelload")
     @ObservationIgnored private let modelLoadQueue = SpeedOCRReader.modelLoadSerial
 
-    init() {
+    init(preload: Bool = true) {
         // ══════════════════════════════════════════════════════════════════════
         // ⚠️ 2026-09-30 修复：模型加载移出 init（改为后台异步 + 惰性补加载）
         // ══════════════════════════════════════════════════════════════════════
@@ -364,13 +364,12 @@ final class SpeedOCRReader {
         //     · 启动被磁盘 I/O + CoreML 内部加载绑死；
         //     · 一旦加载路径被外部事件重入（Apple Event），就是死锁。
         //   新写法把加载挪到后台队列，init 只启动加载、立即返回：
-        //     · 首次推理前由 `ensureModelsLoaded()` 兜底（见 infer 入口），
-        //       若后台还没加载完就阻塞等一次 —— 行为与旧版等价，不丢功能；
-        //     · `modelsReady` 供 UI 如实显示「模型加载中」，绝不假装可用；
+        //     · 离线标注可同步等待；实时路径在请求后预热，首帧也可触发加载；
+        //     · `modelsLoading` 供 UI 如实显示「模型加载中」，绝不假装可用；
         //     · 加载失败时仍走原有的双模型审计分支（提示语义逐字保留）。
         //   **对 shell 启动等价或更快**：原来 371+97ms 在启动关键路径上，
         //   现在并行于窗口构建，首次推理时通常已就绪。
-        startModelLoading()
+        if preload { prepareModels() }
     }
 
     // MARK: - 模型加载状态（异步）
@@ -384,21 +383,22 @@ final class SpeedOCRReader {
     /// 后台加载产物的中转盒：后台队列存入，主线程取用（取走即清）。
     /// 存在的唯一目的是让 `ensureModelsLoaded()` 的同步等待**不必二次加载模型**。
     private nonisolated let loadResultBox = SpeedOCRLoadResultBox()
+    @ObservationIgnored private var pendingFrame: (buffer: CVPixelBuffer, observedAt: Double)?
+
+    func prepareModels() {
+        guard !modelsLoadFinished, !modelsLoading else { return }
+        if AuroraFlags.skipModelLoad {
+            errorMessage = "AURORA_SKIP_MODEL_LOAD=1（诊断）：速度模型延迟到首次推理前加载"
+            return
+        }
+        startModelLoading()
+    }
 
     /// 启动后台加载：在专用串行队列上做 CoreML I/O，完成后回主线程做状态审计。
     /// 幂等 —— 重复调用不会重复加载。
     private func startModelLoading() {
         if modelsLoading || modelsLoadFinished { return }
         modelsLoading = true
-
-        // 诊断开关：AURORA_SKIP_MODEL_LOAD=1 时完全不加载（用于隔离验证归因）。
-        // 此时 modelsLoadFinished 保持 false，首次推理会走 ensureModelsLoaded() 再加载，
-        // 因此该开关不影响功能，只影响加载时机。
-        if AuroraFlags.skipModelLoad {
-            modelsLoading = false
-            errorMessage = "AURORA_SKIP_MODEL_LOAD=1（诊断）：速度模型延迟到首次推理前加载"
-            return
-        }
 
         // 注意：CoreML 的 MLModel 在线程间只读使用是安全的；本类所有可变状态
         // （cnnModel / ppocrModel / ppocrKeys / activeEngine …）都在主线程写入，
@@ -413,18 +413,23 @@ final class SpeedOCRReader {
             self.loadResultBox.store(loaded)
             DispatchQueue.main.async {
                 // 取走即清：若主线程兜底已先取走并应用，这里拿到 nil，绝不重复应用。
-                if let pending = self.loadResultBox.take() {
-                    self.applyLoadedModels(pending)
-                }
-                self.modelsLoading = false
-                self.modelsLoadFinished = true
+                if let pending = self.loadResultBox.take() { self.finishModelLoad(pending) }
             }
         }
     }
 
-    /// 首次推理前兜底：若后台加载尚未完成，同步等待一次（保证不丢功能）。
-    /// 只在极端情况（启动后立刻就有帧）才会真正阻塞，且此时加载通常已完成。
-    func ensureModelsLoaded() {
+    private func finishModelLoad(_ loaded: SpeedOCRLoadedModels) {
+        applyLoadedModels(loaded)
+        modelsLoadFinished = true
+        modelsLoading = false
+        if let frame = pendingFrame {
+            pendingFrame = nil
+            infer(nativePixelBuffer: frame.buffer, observedAt: frame.observedAt)
+        }
+    }
+
+    /// Only the offline batch and CLI self-test paths can block for model I/O.
+    private func ensureModelsLoaded() {
         guard !modelsLoadFinished else { return }
         // 等后台那一轮加载的 I/O 结束（串行队列屏障；store 必然早于本屏障）
         modelLoadQueue.sync { }
@@ -435,19 +440,13 @@ final class SpeedOCRReader {
             //   标注都白付一次全量模型 I/O。产物其实已在盒子里，取用即可。
             //   盒子为空只有两种情况：`AURORA_SKIP_MODEL_LOAD=1`（按设计延迟加载）、
             //   或后台加载异常未回投 —— 这两种才需要自己加载，行为与旧版一致。
-            if let pending = loadResultBox.take() {
-                applyLoadedModels(pending)
-            } else {
-                applyLoadedModels(Self.loadModelsOnBackground())
-            }
-            modelsLoadFinished = true
-            modelsLoading = false
+            finishModelLoad(loadResultBox.take() ?? Self.loadModelsOnBackground())
         }
     }
 
     /// 纯函数式加载：不接触任何实例状态，可在任意队列调用。
     /// 返回三个产物，由调用方在主线程落到实例属性上。
-    private static func loadModelsOnBackground()
+    private nonisolated static func loadModelsOnBackground()
         -> (cnn: MLModel?, ppocr: MLModel?, keys: [String], ppocrFailure: String) {
 
         // ── CNN 备用模型 ──
@@ -510,7 +509,7 @@ final class SpeedOCRReader {
     ///
     ///   保留的第三条（相对路径 `"\(relative).mlmodelc"`）**不是冗余**：
     ///   它相对 **cwd** 解析，覆盖"从项目根手动启动"的场景，与绝对路径互补。
-    private static func modelCandidates(name: String, relative: String) -> [String] {
+    private nonisolated static func modelCandidates(name: String, relative: String) -> [String] {
         let root = AuroraPaths.projectRoot()
         return [
             root.appendingPathComponent("\(relative).mlmodelc").path,
@@ -541,7 +540,7 @@ final class SpeedOCRReader {
     ///
     ///   【质量影响】零（严格说极小）：同权重同算子图，只换执行设备；输出还要过
     ///   CTC 解码 + 置信度门槛，跨设备 float 舍入差异远小于门槛。
-    private static func loadOneModel(candidates: [String]) -> MLModel? {
+    private nonisolated static func loadOneModel(candidates: [String]) -> MLModel? {
         let config = MLModelConfiguration()
         config.computeUnits = .cpuAndNeuralEngine
         for path in candidates {
@@ -655,7 +654,7 @@ final class SpeedOCRReader {
     ///   对已经能跑的环境（shell 启动）唯一变化是**启动更快**。
     /// 兼容壳（2026-09-30）：加载逻辑已统一到 `loadModelsOnBackground()` /
     /// `applyLoadedModels()`，这里保留旧入口供既有调用方使用，语义等价。
-    /// 新代码请用 `ensureModelsLoaded()`（幂等，异步）。
+    /// 实时路径请用 `prepareModels()`（幂等，异步）；同步等待仅供离线处理。
     private func loadCNNModel() {
         if cnnModel == nil {
             cnnModel = Self.loadOneModel(candidates: Self.modelCandidates(
@@ -669,9 +668,12 @@ final class SpeedOCRReader {
     /// 喂入一帧原生速度表 ROI 缓冲：CIImage 路径裁 3 槽（不插值）→ 后台 OCR → 主线程写快照
     /// - Parameter nativePixelBuffer: CaptureEngine onNativeFrame 的原生 ROI 帧（环1 后为速度表切片）
     func infer(nativePixelBuffer: CVPixelBuffer, observedAt: Double = ProcessInfo.processInfo.systemUptime) {
-        // 闸 0（2026-09-30）：模型可能还在后台加载 —— 首次推理前兜底等一次。
-        // 正常情况（启动后 1s 内首帧才到）此时已加载完毕，等于零开销。
-        ensureModelsLoaded()
+        // Match the capture queue's latest-only policy without renewing frame age.
+        guard modelsLoadFinished else {
+            pendingFrame = (nativePixelBuffer, observedAt)
+            startModelLoading()
+            return
+        }
 
         // 调试用：记录原生帧尺寸（环1 后为 ROI 尺寸，无论后续是否被节流都更新）
         let sw = CVPixelBufferGetWidth(nativePixelBuffer)
@@ -825,6 +827,7 @@ final class SpeedOCRReader {
     /// 停止驾驶时清空：递增 generation 让所有在途 OCR 写回失败
     func reset() {
         generation += 1
+        pendingFrame = nil
         speedKmh = -1
         confidence = 0
         isInferencing = false
