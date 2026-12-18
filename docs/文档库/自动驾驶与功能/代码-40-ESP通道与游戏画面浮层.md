@@ -123,12 +123,17 @@ seq += 1        // 变偶：稳定，可读
 读端：
 
 ```
-读 seqBefore → 必须是偶数，否则本帧作废
-读 count / stride / 实体
+读 seqBefore → OSMemoryBarrier() → 必须是偶数，否则本帧作废
+读 heartbeat / flags / collision / count / 实体
+OSMemoryBarrier()
 读 seqAfter  → 必须等于 seqBefore，否则本帧作废
 ```
 
 代价是读端多两次 `load`，收益是**永远不会画出半新半旧的框**（那种画面比不画还糟）。
+
+> ⚠️ **两处容易写错的地方**（`EspChannelReader.readFrame` 的现行实现）：
+> 1. **心跳必须在 seq 稳定窗口之内读**。写端先写 `heartbeat`、最后才把 `seq` 恢复成偶数；若先读心跳再读 `seq`，可能拿到「上一帧的心跳 + 这一帧的数据」。把 seq 检查放到最前面，读前后 seq 一致才能保证 `heartbeat` / `flags` / `collision` / 实体都属于同一帧。
+> 2. **ARM64 是弱内存序，读端也要屏障**。写端已在 seq 奇偶两侧加 release 屏障（`esp_protocol.h` 的 `ChannelWriter.Publish`），但读端若不加 acquire 屏障，CPU 可把后面的数据 load 重排到 seq 检查之前。故读前读后各一次 `OSMemoryBarrier()`——极少成本、每帧一次。
 
 ---
 
