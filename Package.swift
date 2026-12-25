@@ -118,9 +118,7 @@ let package = Package(
             // 原来这里是 62 条 exclude + 62 条逐文件 sources 的手工清单，
             // 每加一个文件都要改两处，漏一处就报 cannot find ... in scope
             // 或刷 "found N file(s) which are unhandled"。
-            // 现在 sources 只列两个目录，exclude 只留「非源码但必须留在原地」的两个文件：
-            //   ① Shaders.metal —— 运行时由 GooseEngine.swift:456 按路径加载，不参与编译
-            //   ② CaptureEngine.swift.bak-* —— 历史备份，非源码（待人工清理）
+            // 现在 sources 只列两个目录，运行时加载的 Shaders.metal 不参与编译。
             // ── 仓库根卫生清单（2026-10-04 P5-A7 机器生成）──
             // ⚠️ 本清单**不是**源码登记表 —— 源码登记在下面的 sources（目录级，自动纳入）。
             //    它只是告诉 SwiftPM「这些不是本 target 的输入」，避免 path="." 把整个仓库
@@ -128,8 +126,7 @@ let package = Package(
             //    新增顶层目录/文件后请跑 `bash scripts/check-package-sources.sh` 校验完整性。
             // 2026-11-25 卫生清理：删 30 项磁盘上已不存在的死条目（.dsh-* 工作区残留、
             //    AuroraDriveUI.bak-* ×10、被整理掉的 desktop-out/ppt/AuroraDrive-项目介绍*
-            //    等——.gitignore:151 记录了那次整理）；唯一保留的缺失项是 build
-            //    （/build/ 在 gitignore，Python 构建工具随时可能重建，防御性保留）；
+            //    等——.gitignore:151 记录了那次整理）；
             //    新增 .upstream-fetch（上游地图数据抓取缓存，untracked，check-package-sources
             //    检出 [unhandled]）；去掉与主清单重复的 docs。删掉的条目若再现，
             //    check-package-sources 会再报 [unhandled]，届时按提示加回即可。
@@ -149,19 +146,25 @@ let package = Package(
                 ".upstream-fetch",
                 ".vscode",
                 ".workbuddy",
+                "Anomaly",
+                "AuroraDrive",
+                "AuroraDrive.app",
+                "AuroraDrive-version.txt",
                 "AuroraDriveUI",
                 "AuroraDriveUI.app",
                 "MaaNTE",
                 "NOTICE",
+                "Probe",
                 "README.en.md",
                 "README.md",
                 "Resources",
+                "Tests",
                 "__pycache__",
-                "build",
                 "checkpoints",
                 "data",
                 "default.metallib",
                 "docs",
+                "esp_tool",
                 "legacy",
                 "models",
                 "print",
@@ -169,7 +172,6 @@ let package = Package(
                 "run.sh",
                 "scripts",
                 "src",
-                "src_backup_cuda_20261115",
                 "第三代自动驾驶模型训练",
                 "codex-context-在线RL链路.md",
                 "_v3_baseline_diag.py",
@@ -189,6 +191,9 @@ let package = Package(
                 "website",
                 "Sources/AuroraDriveShared",
                 "Sources/AuroraDriveUserAgent",
+                "Sources/NextUI",
+                "Sources/NextUIPreview",
+                "Sources/ShmBridge",
                 "Vendor/OpenCVFlow",
                 "Vendor/opencv",
                 "Vendor/MetalGoose/AutoUpdater.swift",
@@ -207,7 +212,6 @@ let package = Package(
                 "Vendor/MetalGoose/Shaders.metal",
                 "Vendor/MetalGoose/WindowCaptureManager.swift",
                 "Vendor/MetalGoose/Engine/Shaders.metal",
-                "Sources/AuroraDrive/Capture/CaptureEngine.swift.bak-20260930",
                 // 2026-10-18 清理：以下条目原未进 exclude，SwiftPM 会遍历它们并报
                 // "found unhandled files" 警告（`scripts/check-package-sources.sh` 检出）。
                 // .agents 是 DSH 技能目录、.backups 是本地备份，

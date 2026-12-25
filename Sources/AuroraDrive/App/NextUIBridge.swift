@@ -91,18 +91,18 @@ final class NXDriveSourceAdapter: NXDriveSource {
             isDriving: state.isDriving,
             mode: state.mode,
             // 速度按 0.1 km/h 量化：低于显示精度的抖动不值得触发重绘。
-            speedTenths: Int((state.speedKmh * 10).rounded()),
-            confidencePercent: Int((state.confidence * 100).rounded()),
-            fpsTenths: Int((state.fps * 10).rounded()),
+            speedTenths: Int(exactly: (state.speedKmh * 10).rounded()) ?? -1,
+            confidencePercent: Int(exactly: (state.confidence * 100).rounded()) ?? 0,
+            fpsTenths: Int(exactly: (state.fps * 10).rounded()) ?? 0,
             region: state.regionLabel,
             isRecording: state.isRecording,
-            speedLimitTenths: Int((state.speedLimit * 10).rounded()),
+            speedLimitTenths: Int(exactly: (state.speedLimit * 10).rounded()) ?? 0,
             roadCondition: state.roadCondition,
             takeover: EmergencyTakeover.shared.userHoldingKey,
             detectionCount: state.detectedBoxCount,
             perceptionMode: state.perceptionMode,
-            screenW: Int(state.screenSize?.width ?? 0),
-            screenH: Int(state.screenSize?.height ?? 0),
+            screenW: Int(exactly: (state.screenSize?.width ?? 0).rounded(.towardZero)) ?? 0,
+            screenH: Int(exactly: (state.screenSize?.height ?? 0).rounded(.towardZero)) ?? 0,
             logCount: NXLogTap.shared.count
         )
     }
@@ -117,18 +117,18 @@ final class NXDriveSourceAdapter: NXDriveSource {
     /// `remoteSpeedKmh = -1` 初值）；OCR 路径同款约定。小于 0 一律视为"无读数"。
     var speedKmh: Double? {
         let v = state.speedKmh
-        return v >= 0 ? v : nil
+        return v.isFinite && v >= 0 ? v : nil
     }
 
     /// 后端 0 表示"引擎尚未上报"（`confidence: Double = 0 // 0~1`），
     /// 不是"置信度真的是 0%"。因此 > 0 才算有效。
     var confidence: Double? {
-        state.confidence > 0 ? state.confidence : nil
+        state.confidence > 0 && state.confidence <= 1 ? state.confidence : nil
     }
 
     /// 后端 0 = 尚未测量（`fps: Double = 0`）。
     var fps: Double? {
-        state.fps > 0 ? state.fps : nil
+        state.fps.isFinite && state.fps > 0 ? state.fps : nil
     }
 
     var regionName: String { state.regionLabel }
@@ -172,8 +172,8 @@ final class NXDriveSourceAdapter: NXDriveSource {
     /// 空掩码（width/height 为 0）直接返回 `.empty`，避免除零。
     private static func convert(_ mask: MaskGrid) -> NXMaskGrid {
         guard mask.width > 0, mask.height > 0 else { return .empty }
-        let total = mask.width * mask.height
-        guard total > 0 else { return .empty }
+        let (total, overflow) = mask.width.multipliedReportingOverflow(by: mask.height)
+        guard !overflow, total > 0 else { return .empty }
         return NXMaskGrid(width: mask.width, height: mask.height,
                           positiveRatio: Double(mask.positiveCount) / Double(total))
     }
@@ -182,7 +182,11 @@ final class NXDriveSourceAdapter: NXDriveSource {
 
     /// 普通 `@Observable` 字段（源码注释明确：尺寸变化必须触发观察，
     /// 否则检测框会错位；仅在尺寸变化时写，属低频）。
-    var screenSize: CGSize? { state.screenSize }
+    var screenSize: CGSize? {
+        guard let size = state.screenSize, size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0 else { return nil }
+        return size
+    }
 
     // MARK: - 画面宿主（第三通道）
 
@@ -220,6 +224,7 @@ final class NXDriveSourceAdapter: NXDriveSource {
     /// ⚠️ `setSpeedLimit` 内部**已含** `pushConfig`（`ControlWiring.swift:196`）。
     /// 同时它会 clamp 到 20…200 —— 桥接层不再自己 clamp，避免两处规则漂移。
     func setSpeedLimit(_ kmh: Double) {
+        guard kmh.isFinite else { return }
         state.setSpeedLimit(kmh, reason: "NextUI 限速滑块")
     }
 
@@ -426,6 +431,7 @@ final class NXLogTap: @unchecked Sendable {
 
     private let lock = NSLock()
     private var entries: [NXLogEntry] = []
+    private var oldest = 0
     private var totalCount: UInt64 = 0
 
     private init() {}
@@ -441,7 +447,8 @@ final class NXLogTap: @unchecked Sendable {
     var recentEntries: [NXLogEntry] {
         lock.lock()
         defer { lock.unlock() }
-        return entries
+        guard oldest != 0 else { return entries }
+        return Array(entries[oldest...]) + entries[..<oldest]
     }
 
     /// 清空已采集的条目。**不重置 `totalCount`**：它是给 UI 判重的版本号，
@@ -450,6 +457,7 @@ final class NXLogTap: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         entries.removeAll(keepingCapacity: true)
+        oldest = 0
     }
 
     /// 由 `LogSink.append` 在**任意线程**调用。
@@ -460,11 +468,13 @@ final class NXLogTap: @unchecked Sendable {
 
         let entry = Self.parse(line, maxTextLength: maxTextLength)
         lock.lock()
-        entries.append(entry)
-        totalCount &+= 1
-        if entries.count > capacity {
-            entries.removeFirst(entries.count - capacity)
+        if entries.count < capacity {
+            entries.append(entry)
+        } else {
+            entries[oldest] = entry
+            oldest = (oldest + 1) % capacity
         }
+        totalCount &+= 1
         lock.unlock()
     }
 
@@ -473,17 +483,14 @@ final class NXLogTap: @unchecked Sendable {
         var time = ""
         var rest = line
 
-        // 时间前缀：`21:44:09 ` （8 字符 + 空格）
-        if line.count >= 9 {
-            let prefix = line.prefix(9)
-            let chars = Array(prefix)
-            let isTime = chars[2] == ":" && chars[5] == ":" && chars[8] == " "
-                && chars[0].isNumber && chars[1].isNumber
-                && chars[3].isNumber && chars[4].isNumber
-                && chars[6].isNumber && chars[7].isNumber
-            if isTime {
-                time = String(chars[0..<8])
-                rest = String(line.dropFirst(9))
+        // DateFormatter can emit either H:mm:ss or HH:mm:ss.
+        let prefix = line.prefix(9).prefix { $0 != " " }
+        if (prefix.count == 7 || prefix.count == 8), prefix.endIndex < line.endIndex {
+            let fields = prefix.split(separator: ":", omittingEmptySubsequences: false)
+            if fields.count == 3, fields[1].count == 2, fields[2].count == 2,
+               fields.allSatisfy({ $0.allSatisfy(\.isNumber) }) {
+                time = String(prefix)
+                rest = String(line[line.index(after: prefix.endIndex)...])
             }
         }
 
@@ -499,8 +506,9 @@ final class NXLogTap: @unchecked Sendable {
             rest = rest.trimmingCharacters(in: .whitespaces)
         }
 
-        if rest.count > maxTextLength {
-            rest = String(rest.prefix(maxTextLength)) + "…"
+        let clipped = rest.prefix(maxTextLength)
+        if clipped.endIndex < rest.endIndex {
+            rest = String(clipped) + "…"
         }
         return NXLogEntry(time: time, tag: tag, text: rest)
     }
@@ -659,6 +667,28 @@ enum NXAutoAttachHookInstaller {
         }
         NXPanelHooks.shared.autoAttachStatusText = {
             MainActor.assumeIsolated { AutoAttachCoordinator.shared.lastState.displayText }
+        }
+    }
+}
+
+// MARK: - ESP 显示开关 + 状态 + 日志的钩子注入（主 target → NextUI 诊断面板）
+
+/// 把 ESP 显示的运行时开关、真实通道状态与 ESP 专属日志接进 NextUI 诊断面板。
+///
+/// 【结构与 `NXAutoAttachHookInstaller` 同款】NextUI 是独立 target，看不见
+///   主 target 的 `ESPOverlayWindow`；主 target 在启动时把闭包写进
+///   `NXPanelHooks`，这是项目既有的跨 target 注入模式。
+@MainActor
+enum NXESPHookInstaller {
+    static func install() {
+        NXPanelHooks.shared.espStatusSnapshot = {
+            MainActor.assumeIsolated { ESPOverlayWindow.shared.statusSnapshot() }
+        }
+        NXPanelHooks.shared.setESPDisplayEnabled = { on in
+            MainActor.assumeIsolated { ESPOverlayWindow.shared.setDisplayEnabled(on) }
+        }
+        NXPanelHooks.shared.espRecentLogs = {
+            MainActor.assumeIsolated { ESPOverlayWindow.shared.recentLogs }
         }
     }
 }

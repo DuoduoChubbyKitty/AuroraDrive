@@ -14,6 +14,7 @@
 import CoreGraphics
 import Foundation
 import AppKit
+import Observation
 
 // MARK: - 图标
 
@@ -77,7 +78,7 @@ final class NXMapIconStore {
         let url = directory.appendingPathComponent(fileName)
         guard let img = NSImage(contentsOf: url),
               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            cache[fileName] = nil
+            cache.updateValue(nil, forKey: fileName)
             missingCount += 1
             return nil
         }
@@ -108,6 +109,7 @@ struct NXMapPolyline {
 /// 初版误按 5 元素读，把「米数」当节点下标，连出一堆跨全图直线）。
 /// 这里沿用**修正后**的读法：优先用 `e[3]` 的形状折线。
 @MainActor
+@Observable
 final class NXMapRoadStore {
     static let shared = NXMapRoadStore()
 

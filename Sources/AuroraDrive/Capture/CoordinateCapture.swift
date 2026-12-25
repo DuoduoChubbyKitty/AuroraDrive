@@ -43,6 +43,9 @@ func pcap_compile(_ p: OpaquePointer, _ fp: UnsafeMutablePointer<bpf_program>, _
 @_silgen_name("pcap_setfilter")
 func pcap_setfilter(_ p: OpaquePointer, _ fp: UnsafeMutablePointer<bpf_program>) -> Int32
 
+@_silgen_name("pcap_freecode")
+func pcap_freecode(_ fp: UnsafeMutablePointer<bpf_program>)
+
 @_silgen_name("pcap_loop")
 func pcap_loop(_ p: OpaquePointer, _ cnt: Int32, _ callback: pcap_callback?, _ user: UnsafeMutableRawPointer?) -> Int32
 
@@ -228,30 +231,10 @@ func toPose(_ location: Vec3, _ rotation: Vec3) -> Pose {
     return (location.0, location.1, location.2, pitch, heading)
 }
 
-/// 判断IP是否是本地地址
-func isLocalishAddress(_ ipStr: String) -> Bool {
-    guard let addr = ipStr.split(separator: ".").compactMap({ Int($0) }).count == 4 ? ipStr : nil else {
-        return ipStr.hasPrefix("fe80") || ipStr.hasPrefix("::1") || ipStr == "127.0.0.1"
-    }
-    // 简化：检查是否是私有地址
-    let parts = ipStr.split(separator: ".").compactMap { Int($0) }
-    guard parts.count == 4 else { return false }
-    if parts[0] == 10 { return true }
-    if parts[0] == 172 && parts[1] >= 16 && parts[1] <= 31 { return true }
-    if parts[0] == 192 && parts[1] == 168 { return true }
-    if parts[0] == 127 { return true }
-    if parts[0] == 169 && parts[1] == 254 { return true }
-    return false
-}
-
-/// 判断包方向
-func packetDirection(src: String, dst: String) -> String {
-    if src.isEmpty || dst.isEmpty { return "unknown" }
-    let srcLocal = isLocalishAddress(src)
-    let dstLocal = isLocalishAddress(dst)
-    if srcLocal && !dstLocal { return "c2s" }
-    if dstLocal && !srcLocal { return "s2c" }
-    return "unknown"
+/// IPv4 方向只依赖地址前两字节；无需先格式化 IP 再拆回整数。
+private func isLocalIPv4(_ first: UInt8, _ second: UInt8) -> Bool {
+    first == 10 || first == 127 || (first == 172 && (16...31).contains(second))
+        || (first == 192 && second == 168) || (first == 169 && second == 254)
 }
 
 // MARK: - 解码器（从Python _Decoder移植）
@@ -589,6 +572,8 @@ private let pcapLogCandidates: [String] = {
 
 /// 本进程选定并已验证可写的日志路径（首次调用时探测一次并缓存）。
 private var pcapLogResolvedPath: String?
+private let pcapLogLock = NSLock()
+private let pcapLogFormatter = ISO8601DateFormatter()
 
 // ── 日志上限与轮转（2026-10-04 A4）────────────────────────────────────────
 //
@@ -606,26 +591,14 @@ private var pcapLogResolvedPath: String?
 // 【为什么节流】轮转检查要 `stat` 一次（约 2~5 µs）。pcapLog 在突发流量下
 //   每秒可被调用上百次，逐次 stat 属白烧。故每 64 次写入才检查一次 ——
 //   最坏情况文件超出上限 64 条日志（≈6 KB），相对 8 MB 上限可忽略。
-private let pcapLogMaxBytes: UInt64 = 8 * 1024 * 1024
+private let pcapLogMaxBytes: Int64 = 8 * 1024 * 1024
 private let pcapLogCheckEvery: UInt64 = 64
 private var pcapLogWriteCount: UInt64 = 0
 
-/// 超过上限则把当前日志改名为 `<path>.1`（覆盖旧备份）并重建空文件。
-/// 返回 true 表示发生了轮转。**只改名、不删日志、不改路径。**
-private func pcapLogRotateIfNeeded(path: String) -> Bool {
-    let fm = FileManager.default
-    guard let attrs = try? fm.attributesOfItem(atPath: path),
-          let size = attrs[.size] as? UInt64,
-          size >= pcapLogMaxBytes else { return false }
-    let backup = path + ".1"
-    try? fm.removeItem(atPath: backup)               // 单备份：旧 .1 直接覆盖
-    try? fm.moveItem(atPath: path, toPath: backup)   // 当前 → .1
-    fm.createFile(atPath: path, contents: nil)       // 重建空文件
-    return true
-}
-
 func pcapLog(_ msg: String) {
-    let ts = ISO8601DateFormatter().string(from: Date())
+    pcapLogLock.lock()
+    defer { pcapLogLock.unlock() }
+    let ts = pcapLogFormatter.string(from: Date())
     let line = ts + " " + msg + "\n"
     guard let data = line.data(using: .utf8) else { return }
 
@@ -633,42 +606,30 @@ func pcapLog(_ msg: String) {
     // 这样本轮就落到新文件里，不留「已超限却还在写旧文件」的窗口。
     pcapLogWriteCount &+= 1
     if pcapLogWriteCount % pcapLogCheckEvery == 0, let path = pcapLogResolvedPath {
-        _ = pcapLogRotateIfNeeded(path: path)
+        _ = LogFile.rotateIfNeeded(path: path, limit: pcapLogMaxBytes)
     }
 
     // 已有可用路径 → 直接追加（热路径，不重复探测）
     if let path = pcapLogResolvedPath {
-        if let handle = try? FileHandle(forWritingTo: URL(fileURLWithPath: path)) {
-            handle.seekToEndOfFile()
-            handle.write(data)
-            try? handle.close()
-            return
-        }
+        if LogFile.append(data, to: path) { return }
         // 原路径失效（文件被删/权限变化）→ 重新探测
         pcapLogResolvedPath = nil
     }
 
     for path in pcapLogCandidates {
-        let url = URL(fileURLWithPath: path)
-        // 文件不存在则先创建（createFile 对已存在文件是幂等 no-op）
-        if !FileManager.default.fileExists(atPath: path) {
-            FileManager.default.createFile(atPath: path, contents: nil)
-        }
-        guard let handle = try? FileHandle(forWritingTo: url) else { continue }
-        handle.seekToEndOfFile()
-        handle.write(data)
-        try? handle.close()
+        guard LogFile.append(data, to: path) else { continue }
         pcapLogResolvedPath = path
         return
     }
     // 全部候选都不可写：不静默，落到 stdout 至少留痕
-    FileHandle.standardError.write(data)
+    try? FileHandle.standardError.write(contentsOf: data)
 }
 
 final class CoordinateCapture {
     static var activeInstance: CoordinateCapture? = nil
     private let decoder = UE5Decoder()
     private var sample: Pose?
+    private var mapFixes = MapFixHistory<Pose>()
     private var sampleAt: Double = 0
     /// 加速度快照（**由 `lock` 保护的副本**）。
     ///
@@ -681,7 +642,7 @@ final class CoordinateCapture {
     private var accelSampleAt: Double = 0
     private var lastSampleWall: Double = 0
     private let interval: Double = 1.0 / 30.0
-    private var running = false
+    private var running: Bool { !Thread.current.isCancelled }
     private let lock = NSLock()
 
     // MARK: - 自适应网卡（探测 → 锁定 → 失流重探）
@@ -920,6 +881,20 @@ final class CoordinateCapture {
     /// 游戏没在跑时（无 TCP 30031）拒绝学习杂包端口，
     /// 斩断"杂包解码→学习端口→维持 hasRecentTraffic→继续解码"的自维持循环。
     private var hasSeenTcp30031 = false
+    /// 「游戏进程在跑」的直接证据提供者（主 target 注入 GameProcessSnapshot 缓存）。
+    ///
+    /// 【为什么需要】2026-12-20 实测（1.6.1，/tmp/aurora_pcap.log 全程 18 小时）：
+    ///   游戏不再发任何 30031 流量 —— 「锁定监听/探测命中」零次，`hasSeenTcp30031`
+    ///   永不置位；但探测窗口里包计数仍在涨、解码器仍解出真坐标样本（样本=7）。
+    ///   learnGamePort 被旧守卫永久拒绝 → 探测永不命中 → hasRecentTraffic 恒假
+    ///   → 定位停在「已抓包 · 等待定位数据」。2026-10-15 守卫的本意是「游戏没在
+    ///   跑 → 拒绝学习」（防杂包端口自维持），TCP 30031 只是当时的**代理判据**；
+    ///   进程在跑是同一语义的更直接证据。
+    ///
+    /// nil = 无人注入（自检/独立运行）→ 只用旧心跳判据，行为与改动前一致。
+    /// 读取发生在抓包线程：实现必须线程安全（GameProcessSnapshot.gameRunning
+    /// 内部有 NSLock）。
+    var gameRunningProvider: (() -> Bool)?
     private var statC2S = 0
     private var statDecodeCalls = 0
     private var statCandHits = 0
@@ -1122,6 +1097,7 @@ final class CoordinateCapture {
             pcap_close(handle)
             return nil
         }
+        defer { pcap_freecode(&filterProgram) }
         guard pcap_setfilter(handle, &filterProgram) >= 0 else {
             pcapLog("[CoordinateCapture] \(name) pcap_setfilter失败")
             pcap_close(handle)
@@ -1241,22 +1217,17 @@ final class CoordinateCapture {
 
     /// 锁定监听：只读命中网卡，收到包即处理；连续 streamLostWindow 秒无包 → 返回（交给主循环重探）。
     private func listenLocked(handle: OpaquePointer, name: String) {
-        pcapLog("[CoordinateCapture] 锁定监听 \(name)（过滤器: TCP/UDP 30031）")
+        pcapLog("[CoordinateCapture] 锁定监听 \(name)")
         while running {
             var headerPtr: UnsafeMutablePointer<pcap_pkthdr>? = nil
             var packetPtr: UnsafePointer<UInt8>? = nil
             let result = pcap_next_ex(handle, &headerPtr, &packetPtr)
             if result == 1, let h = headerPtr, let p = packetPtr {
                 processPacket(header: h.pointee, packet: p)
-                continue
             }
             if result < 0 { break }   // 句柄失效（网卡消失等）→ 回主循环重探
-            // result == 0：超时无包（pcap 已阻塞 to_ms=100）。失流判定与
-            // hasRecentTraffic 同一把尺子（读 lastPacketWall）。
-            lock.lock()
-            let last = lastPacketWall
-            lock.unlock()
-            if Date().timeIntervalSince1970 - last >= Self.streamLostWindow { return }
+            // 系统 UDP 持续到达时 pcap 不会超时，仍须按最后一次有效流量判失流。
+            if !hasRecentTraffic(window: Self.streamLostWindow) { return }
         }
     }
 
@@ -1280,6 +1251,7 @@ final class CoordinateCapture {
     private func supervisorLoop() {
         pcapLog("[pcap] 自适应网卡主循环启动（探测 高嫌疑\(Int(Self.probeWindowPrimaryForKnownCadence * 1000))ms/其余\(Int(Self.probeWindowOther * 1000))ms / 重探间隔 \(Int(Self.probeRetryInterval))s / 失流窗口 \(Int(Self.streamLostWindow))s）")
         var errbuf = [CChar](repeating: 0, count: 256)
+        var primaryExtension: TimeInterval = 0
         while running {
             // ── 阶段 1：探测 ──
             let preferred = defaultRouteInterface()
@@ -1291,6 +1263,8 @@ final class CoordinateCapture {
                 continue
             }
             var locked: (handle: OpaquePointer, name: String)? = nil
+            let primary = preferred ?? lastGoodInterface
+            var openedPrimary = false
             for name in candidates {
                 guard running else { break }
                 // 分级窗口：默认路由 / 上次命中 的网卡给足时间覆盖**实测坐标周期**；
@@ -1301,18 +1275,23 @@ final class CoordinateCapture {
                 //   实测坐标包严格每 15.01 秒一个，2.5 秒窗口命中率仅约 17%，
                 //   导致「游戏明明在跑、en8 明明有流量，却反复探不到、锁不上」。
                 //   16 秒 ≥ 一个完整周期，单次探测即必中。
-                let w = (name == preferred || name == lastGoodInterface)
+                var w = (name == preferred || name == lastGoodInterface)
                     ? Self.probeWindowPrimaryForKnownCadence : Self.probeWindowOther
+                if name == primary { w += primaryExtension }
                 guard let (handle, got) = probe(interface: name, window: w, errbuf: &errbuf) else { continue }
+                if name == primary { openedPrimary = true }
                 if got {
                     locked = (handle, name)
-                    pcapLog("[CoordinateCapture] ✓ 探测命中：\(name) 有真实 30031 流量 → 锁定监听")
                     break
                 }
                 pcap_close(handle)   // 这张没流量：关掉，试下一张
             }
+            primaryExtension = 0
+            guard running else {
+                if let locked { pcap_close(locked.handle) }
+                break
+            }
             guard let locked else {
-                pcapLog("[CoordinateCapture] 第 \(probeRounds) 轮探测：\(candidates.count) 张网卡均无 30031 流量（游戏未启动/未进游戏），\(Int(Self.probeRetryInterval))s 后重探")
                 // ⚠️ 2026-09-30 性能修复：空闲指数退避。
                 //
                 // 【问题】原实现每轮探测结束都固定 `sleepInterruptible(probeRetryInterval)`
@@ -1335,11 +1314,14 @@ final class CoordinateCapture {
                 probeFailStreak += 1
                 let backoff = min(Self.probeRetryInterval * pow(2.0, Double(probeFailStreak - 1)),
                                   Self.probeIdleBackoffCap)
+                // 在线时将退避时间留给下一轮主网卡，避免关掉句柄盲等 30s。
+                // 未打开主网卡（如无权限）仍需休眠，避免快速失败循环。
+                if openedPrimary && gameRunningProvider?() == true { primaryExtension = backoff }
                 if probeFailStreak <= 3 || probeFailStreak % 5 == 0 {
-                    // 退避本身也要可观测：否则将来会有人以为「抓包线程死了」。
-                    pcapLog("[CoordinateCapture] 空闲退避：连续 \(probeFailStreak) 轮无流量 → 下次探测间隔 \(String(format: "%.0f", backoff))s")
+                    let action = primaryExtension > 0 ? "延长主网卡监听" : "空闲退避"
+                    pcapLog("[CoordinateCapture] 连续 \(probeFailStreak) 轮无有效流量，\(action) \(Int(backoff))s")
                 }
-                sleepInterruptible(backoff)
+                if primaryExtension == 0 { sleepInterruptible(backoff) }
                 continue
             }
             // 命中：立刻复位退避，恢复 2s 的灵敏探测
@@ -1353,7 +1335,7 @@ final class CoordinateCapture {
 
             // ── 阶段 3：失流 / 句柄失效 → 回探测 ──
             if running {
-                pcapLog("[CoordinateCapture] ⟳ \(locked.name) 停流（连续 \(Int(Self.streamLostWindow))s 无 30031 包）→ 重新探测")
+                pcapLog("[CoordinateCapture] \(locked.name) 停流（连续 \(Int(Self.streamLostWindow))s 无有效流量）→ 重新探测")
                 setActiveInterface(nil)
             }
             pcap_close(locked.handle)
@@ -1364,14 +1346,13 @@ final class CoordinateCapture {
 
     /// 启动抓包 — 启动自适应主循环（探测 → 锁定 → 失流重探，全程零人工干预）
     func start() -> Bool {
-        guard !running else { return true }
-        running = true
+        if let thread = supervisorThread, !thread.isCancelled, !thread.isFinished { return true }
         supervisorThread = Thread { [weak self] in
             self?.supervisorLoop()
         }
         supervisorThread?.name = "com.aurora.coordinate-capture"
         supervisorThread?.start()
-        pcapLog("[CoordinateCapture] 自适应抓包已启动 (过滤器: TCP/UDP 30031)")
+        pcapLog("[CoordinateCapture] 自适应抓包已启动")
         return true
     }
 
@@ -1398,7 +1379,7 @@ final class CoordinateCapture {
         defer { logStats() }
         let timestamp = Double(header.ts.tv_sec) + Double(header.ts.tv_usec) / 1_000_000.0
         let caplen = Int(header.caplen)
-        let data = Array(UnsafeBufferPointer(start: packet, count: caplen))
+        let data = UnsafeBufferPointer(start: packet, count: caplen)
         // ══════════════════════════════════════════════════════════════════
         // ⚠️ 2026-09-30 修复：链路层头长度不再硬编码 14。
         // ══════════════════════════════════════════════════════════════════
@@ -1421,23 +1402,24 @@ final class CoordinateCapture {
         //     其余未知类型 → 回退 14（与改动前一致，不引入新行为）。
         //   物理网卡路径行为**逐字不变**。
         let linkOffset = Self.linkLayerHeaderLength(forDLT: currentDataLinkType)
-        guard data.count > linkOffset else { return }
+        guard data.count >= linkOffset + 20 else { return }
         var offset = linkOffset
-        guard offset < data.count else { return }
         let ipVersion = (data[offset] >> 4) & 0x0F
         if ipVersion != 4 { return }
         let ipHeaderLen = Int(data[offset] & 0x0F) * 4
-        guard offset + ipHeaderLen <= data.count else { return }
+        guard ipHeaderLen >= 20, offset + ipHeaderLen <= data.count else { return }
         let protocolNum = data[offset + 9]
-        let srcIP = "\(data[offset+12]).\(data[offset+13]).\(data[offset+14]).\(data[offset+15])"
-        let dstIP = "\(data[offset+16]).\(data[offset+17]).\(data[offset+18]).\(data[offset+19])"
+        let srcLocal = isLocalIPv4(data[offset+12], data[offset+13])
+        let dstLocal = isLocalIPv4(data[offset+16], data[offset+17])
         offset += ipHeaderLen
         // TCP(6) 可变头；UDP(17) 固定8字节头——对齐MaaNTE原版，UE5移动同步可能走UDP
         let transportStart: Int
         if protocolNum == 6 {
             guard offset + 20 <= data.count else { return }
             transportStart = offset
-            offset += Int(data[offset+12] >> 4) * 4
+            let tcpHeaderLen = Int(data[offset+12] >> 4) * 4
+            guard tcpHeaderLen >= 20 else { return }
+            offset += tcpHeaderLen
         } else if protocolNum == 17 {
             guard offset + 8 <= data.count else { return }
             transportStart = offset
@@ -1446,13 +1428,9 @@ final class CoordinateCapture {
             return
         }
         guard offset < data.count else { return }
-        let payload = Array(data[offset...])
-        let direction = packetDirection(src: srcIP, dst: dstIP)
-        if direction == "s2c" { statS2C += 1 }
-        guard transportStart + 4 <= data.count else { return }
+        if !srcLocal && dstLocal { statS2C += 1 }
         let srcPort = (Int(data[transportStart]) << 8) | Int(data[transportStart+1])
         let dstPort = (Int(data[transportStart+2]) << 8) | Int(data[transportStart+3])
-        let flow: Flow = (srcIP, srcPort, dstIP, dstPort, protocolNum == 6 ? "TCP" : "UDP")
 
         // ── S2C 通道（2026-09-30 根因修正：不再送解码器）──
         // ⚠️ 推翻 2026-09-25 的「移动包全部是 s2c（服务器下发轨迹点）」结论：
@@ -1468,26 +1446,35 @@ final class CoordinateCapture {
         // ── 游戏流量标记（裸 UDP 下必须区分游戏包与系统 UDP，见 markGameTraffic）──
         // ① 端口 30031：游戏心跳/元数据通道，恒定存在
         // ② 已学习的游戏端口：此前解出过真样本的端口
-        if isGamePort(flow.1) || isGamePort(flow.3) {
+        if isGamePort(srcPort) || isGamePort(dstPort) {
             markGameTraffic()
         }
         // ★ 2026-10-15 修复：见到 TCP 30031（游戏心跳）时标记。
         //   单调布尔，置 true 后不重置。learnGamePort 据此判断"游戏是否在跑"，
         //   拒绝在游戏未启动时学习杂包端口（斩断自维持循环）。
-        if protocolNum == 6 && (flow.1 == 30031 || flow.3 == 30031) {
+        if protocolNum == 6 && (srcPort == 30031 || dstPort == 30031) {
             hasSeenTcp30031 = true
         }
-        if direction == "s2c" { return }
-        if direction != "c2s" { return }
+        guard srcLocal && !dstLocal else { return }
         statC2S += 1
         // findCandidates 需要 searchEnd > 190 位 → payload ≥ 32 字节。
         // 对齐MaaNTE原版"payload非空即试"：旧代码 <70 丢弃把 48 字节的 c2s 移动包全部挡在了 decode 之外。
-        guard payload.count >= 32 else { return }
+        guard data.count - offset >= 32 else { return }
+        let srcIP = "\(data[linkOffset+12]).\(data[linkOffset+13]).\(data[linkOffset+14]).\(data[linkOffset+15])"
+        let dstIP = "\(data[linkOffset+16]).\(data[linkOffset+17]).\(data[linkOffset+18]).\(data[linkOffset+19])"
+        let flow: Flow = (srcIP, srcPort, dstIP, dstPort, protocolNum == 6 ? "TCP" : "UDP")
+        let payload = Array(data[offset...])
         statDecodeCalls += 1
         if let pose = decoder.decode(payload: payload, timestamp: timestamp, flow: flow) {
             statSamples += 1
             // 解出**真样本** → 记住这条通道的远端端口（裸 UDP 下甄别游戏流量的依据）
             learnGamePort(flow.3)
+            // 同样以真样本刷新判活：decode 返回 pose = 候选验证 + 连续性锁定都
+            // 通过，这条流量本身就是游戏移动包，与 markGameTraffic 的判据注释
+            // （"解出真样本"）语义一致。1.6.1 起无 30031 心跳、learnGamePort 可能
+            // 因守卫未放行而学不到端口 —— 若只靠端口白名单判活，会出现
+            // 「样本持续落地、探测却报无流量」的实测矛盾（2026-12-20 日志）。
+            markGameTraffic()
             let now = Date().timeIntervalSince1970
             lock.lock()
             let gap = now - lastSampleWall
@@ -1599,11 +1586,19 @@ final class CoordinateCapture {
     /// 【为什么不破坏正常定位】游戏在跑时 TCP 30031 必然到来（15s 心跳），
     ///   置位后本守卫恒通；游戏退出后 hasRecentTraffic 经 20s 窗口自然过期，
     ///   行为与修复前一致。
+    ///
+    /// ⚠️ 2026-12-20 现实修正：1.6.1 起游戏不再发 TCP 30031（见
+    ///   `gameRunningProvider` 注释的实测），上面的"必然到来"在 1.6.1 已不成立
+    ///   —— 守卫永不放行，定位永久丢失。放行条件放宽为**二选一**：
+    ///   ① 曾见 TCP 30031 心跳（1.5.x 行为，保持兼容）；
+    ///   ② 游戏进程在跑（直证 provider；provider 未注入时回退 ①，行为不变）。
+    ///   两者语义相同：游戏在跑才允许学习，杂包端口无法在游戏关闭时自维持。
     private func learnGamePort(_ port: Int) {
         lock.lock()
-        let allowed = hasSeenTcp30031
+        let allowedByHeartbeat = hasSeenTcp30031
+        let provider = gameRunningProvider
         lock.unlock()
-        guard allowed else { return }
+        guard allowedByHeartbeat || provider?() == true else { return }
         lock.lock()
         if gamePorts.count < 8 { gamePorts.insert(port) }
         lock.unlock()
@@ -1747,25 +1742,35 @@ final class CoordinateCapture {
     static let poseRecentWindow: Double = 40.0   // ≈ 2.6 个 15s 周期
     static let poseStaleWindow: Double = 90.0    // ≈ 6 个周期；再久就认定丢了
 
+    static func mapTier(age: TimeInterval, awaitingConfirmation: Bool,
+                        live: TimeInterval = poseFreshWindow, recent: TimeInterval = poseRecentWindow,
+                        stale: TimeInterval = poseStaleWindow) -> PoseTier {
+        guard age.isFinite, age >= 0, age <= stale else { return .lost }
+        guard !awaitingConfirmation else { return .stale }
+        if age <= live { return .live }
+        return age <= recent ? .recent : .stale
+    }
+
     /// 带 tier 的读取 —— 消费者按档位决定态度（UI 显示 / 决策权重 / 控制策略）。
     ///
-    /// - Returns: `(tier, pose?, ageSeconds)`；`pose` 为 nil 仅当从未有过样本。
+    /// The last accepted sample and its original timestamp, never the poll time.
     func readWithTier(
         live: Double = CoordinateCapture.poseFreshWindow,
         recent: Double = CoordinateCapture.poseRecentWindow,
         stale: Double = CoordinateCapture.poseStaleWindow
-    ) -> (tier: PoseTier, pose: Pose?, ageSeconds: Double?) {
+    ) -> (tier: PoseTier, pose: Pose?, ageSeconds: Double?, sampleTime: Double?) {
         lock.lock()
         defer { lock.unlock() }
-        guard let s = sample else { return (.lost, nil, nil) }
-        let age = Date().timeIntervalSince1970 - lastSampleWall
-        let tier: PoseTier
-        if age <= live { tier = .live }
-        else if age <= recent { tier = .recent }
-        else if age <= stale { tier = .stale }
-        else { tier = .lost }
+        let now = Date().timeIntervalSince1970
+        guard let s = sample, lastSampleWall <= now else { return (.lost, nil, nil, nil) }
+        let point = worldToMapPixel(s)
+        mapFixes.observe(s, x: point.mapX, y: point.mapY, at: lastSampleWall, window: live)
+        guard let fix = mapFixes.accepted else { return (.lost, nil, nil, nil) }
+        let age = now - fix.time
+        let tier = Self.mapTier(age: age, awaitingConfirmation: fix.time != lastSampleWall,
+                                live: live, recent: recent, stale: stale)
         // ⚠️ `live` 之外的档位**仍然返回位置**（不闪断）；是否采信由调用方按档位决定。
-        return (tier, s, age)
+        return (tier, fix.value, age, fix.time)
     }
 
     /// 读取坐标并附带新鲜度。
@@ -1782,12 +1787,9 @@ final class CoordinateCapture {
 
     /// 停止抓包（自适应主循环 + 当前锁定句柄）——幂等，deinit 兜底。
     func close() {
-        let wasRunning = running
-        running = false
-        supervisorThread?.cancel()
-        if wasRunning {
-            pcapLog("[CoordinateCapture] 抓包已停止（自适应主循环退出）")
-        }
+        guard let thread = supervisorThread, !thread.isCancelled else { return }
+        thread.cancel()
+        pcapLog("[CoordinateCapture] 抓包已停止（自适应主循环退出）")
     }
 
     /// 自适应状态摘要（诊断/自检用，单行）

@@ -607,13 +607,31 @@ private func mapTestT5bBaseMapSoak(_ r: inout MapTestResult) {
 // MARK: T6 断网可用
 // ---------------------------------------------------------------------------
 
+enum MapDependencyAudit {
+    static let remoteTiles = ["raw.githubusercontent.com", "maante.org", "MapSource", "map-tiles"]
+    static let webContainers = ["import WebKit", "WKWebView"]
+
+    static func matches(_ source: String, relativePath: String) -> [String] {
+        var hits = remoteTiles.filter { source.contains($0) }
+        // The cloud browser is unrelated to maps. It still must not load remote tiles.
+        if relativePath != "AuroraDrive/App/CloudGameWindow.swift" {
+            for token in webContainers where source.contains(token) {
+                if source.split(separator: "\n").contains(where: {
+                    $0.contains(token) && !$0.drop(while: \.isWhitespace).hasPrefix("//")
+                }) { hits.append(token) }
+            }
+        }
+        return hits
+    }
+}
+
 private func mapTestT6(_ r: inout MapTestResult) {
     print("\n[T6] 断网可用（零远端依赖：源码静态扫描 + 本地底图）")
 
     // ── ① 静态扫描：源码里不许再出现远端瓦片 / 网页容器字样 ──
     // 专门防「以后有人又把远端瓦片或 WKWebView 塞回来」。
     // 扫描器自身（MapSelfTest.swift）必须排除 —— 下面 needles 的字面量就在这里，
-    // 不排除会自匹配。除它以外 Sources/AuroraDrive 下所有 .swift 全扫。
+    // 不排除会自匹配。主程序和 NextUI 两个地图实现都要检查。
     //
     // 【2026-10-07 精度修正】T6 原来把裸词 `"WebKit"` 当禁用词，结果误判
     //   `Agent/WebSearch.swift` —— 那里是 **HTTP User-Agent 字符串**里的
@@ -622,19 +640,29 @@ private func mapTestT6(_ r: inout MapTestResult) {
     //     · `import WebKit`（框架导入）
     //     · `WKWebView`（网页容器，已单独在列）
     //   UA 字符串不再误伤。
-    let needles = ["raw.githubusercontent.com", "maante.org",
-                   "MapSource", "map-tiles", "import WebKit", "WKWebView"]
-    let srcRoot = AuroraPaths.projectRoot().appendingPathComponent("Sources/AuroraDrive")
+    let needles = MapDependencyAudit.remoteTiles + MapDependencyAudit.webContainers
+    let srcRoot = AuroraPaths.projectRoot().appendingPathComponent("Sources")
     var scanned = 0
     var hits: [String] = []
-    if let en = FileManager.default.enumerator(at: srcRoot, includingPropertiesForKeys: nil) {
+    for target in ["AuroraDrive", "NextUI"] {
+        let root = srcRoot.appendingPathComponent(target)
+        guard let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
+            hits.append("\(target): cannot enumerate sources")
+            continue
+        }
         var files: [URL] = []
         for case let u as URL in en where u.pathExtension == "swift" { files.append(u) }
+        if files.isEmpty { hits.append("\(target): no Swift files") }
         files.sort { $0.path < $1.path }
-        for f in files where f.lastPathComponent != "MapSelfTest.swift" {
-            guard let text = try? String(contentsOf: f, encoding: .utf8) else { continue }
+        for f in files {
+            let relative = String(f.path.dropFirst(srcRoot.path.count + 1))
+            if relative == "AuroraDrive/App/MapSelfTest.swift" { continue }
+            guard let text = try? String(contentsOf: f, encoding: .utf8) else {
+                hits.append("\(relative): unreadable")
+                continue
+            }
             scanned += 1
-            for n in needles where text.contains(n) {
+            for n in MapDependencyAudit.matches(text, relativePath: relative) {
                 hits.append("\(f.lastPathComponent)→\(n)")
             }
         }
@@ -642,7 +670,7 @@ private func mapTestT6(_ r: inout MapTestResult) {
     r.check("T6 · 静态扫描无远端依赖字样", scanned > 0 && hits.isEmpty,
             "扫描 \(scanned) 个 .swift，命中 \(hits.count) 处"
             + (hits.isEmpty ? "" : "：" + hits.prefix(5).joined(separator: "，")))
-    r.info("     禁用词：\(needles.joined(separator: " / "))（排除扫描器自身）")
+    r.info("     禁用词：\(needles.joined(separator: " / "))（仅云游戏窗口可用 WebKit，排除扫描器自身）")
 
     // ── ② 底图必须来自本地，且能被 MapTileImage 的真实取图路径加载 ──
     let bmPath = AuroraPaths.projectRoot()

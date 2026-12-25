@@ -353,13 +353,17 @@ final class MapIconStore {
 
     private init() {}
 
-    func configure(dir: URL?) { self.dir = dir }
+    func configure(dir: URL?) {
+        guard self.dir != dir else { return }
+        self.dir = dir
+        cache.removeAll(keepingCapacity: true)
+    }
 
     /// 取图标。首次访问读盘并缓存（含失败结果）。
     func image(_ file: String?) -> NSImage? {
         guard let file, !file.isEmpty else { return nil }
         if let hit = cache[file] { return hit }          // 含负缓存命中
-        guard let dir else { cache[file] = nil; return nil }
+        guard let dir else { return nil }
         let url = dir.appendingPathComponent(file)
         let img = NSImage(contentsOf: url)
         cache[file] = img
@@ -379,7 +383,8 @@ final class MapIconStore {
             for f in pending {
                 loaded[f] = NSImage(contentsOf: dir.appendingPathComponent(f))
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [loaded] in
+                guard self.dir == dir else { return }
                 for (k, v) in loaded where self.cache[k] == nil { self.cache[k] = v }
             }
         }

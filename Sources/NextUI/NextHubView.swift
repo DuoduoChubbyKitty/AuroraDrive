@@ -990,39 +990,23 @@ final class NXHubLiveData {
             return
         }
 
-        // 与 NextDriveView 用同一个 model 字段（NXDriveSource.fps）；
-        // 未注入 source 时才回落帧通道头部的真实 fpsMilli。两条路径都不写死数字。
-        let fps = resolveFPS(shmFPSMilli: sample.fpsMilli)
+        let fps = sample.fpsText
         if fps != fpsText { fpsText = fps }
 
-        guard sample.isFresh else {
+        guard sample.isFresh, sample.frameSeq > 0 else {
             if previewFrame != nil { previewFrame = nil }
-            lastSampledSeq = sample.frameSeq
-            return
-        }
-        guard sample.frameSeq > 0 else {
-            if previewFrame != nil { previewFrame = nil }
+            lastSampledSeq = 0
             return
         }
         // 同一帧不重复解码：预览 4Hz 而引擎 15Hz，跳过重复帧省一次 CGImage 构造。
         guard sample.frameSeq != lastSampledSeq else { return }
+        guard let frame = NXFrameProbe.decodeFrame(of: sample) else {
+            if previewFrame != nil { previewFrame = nil }
+            lastSampledSeq = 0
+            return
+        }
         lastSampledSeq = sample.frameSeq
-        previewFrame = NXFrameProbe.decodeFrame(of: sample)
-    }
-
-    /// 推理帧率：**与 `NextDriveView` 完全同源同格式** —— 都读
-    /// `/aurora_frame_v1` 头部的 `fpsMilli`，都用 `%.0f` 四舍五入到整数 Hz。
-    ///
-    /// 【为什么不再读 `NXDriveSource.fps`】2026-12-03 22:29 `NextDriveView` 重构后，
-    /// 它顶栏的帧率 chip 已改由 `NXFrameProbe.sample().fpsMilli` 驱动
-    /// （`NextDriveView.swift:839-847`），`source.fps` 只剩进 `Fingerprint` 做变化检测，
-    /// 不再驱动任何 chip。若 Hub 仍优先读 `source.fps` 并格式化成 `%.1f`，
-    /// 两页就会出现两个不同的帧率口径 —— 这正是"各自造一套"。
-    /// 故此处与其对齐：同一字段、同一格式、同样在无数据时显示「— Hz」。
-    private func resolveFPS(shmFPSMilli: UInt32) -> String {
-        shmFPSMilli > 0
-            ? String(format: "%.0f Hz", Double(shmFPSMilli) / 1000.0)
-            : "— Hz"
+        previewFrame = frame
     }
 
     // MARK: 卡片组装（视觉组件复用，不新造样式）
@@ -1115,7 +1099,7 @@ final class NXHubLiveData {
             case .unavailable: NXColor.textTertiary
             case .ready:     NXColor.ok
             case .stale, .dataStale, .invalidFrame: NXColor.amber
-            case .gone, .incompatible: NXColor.danger
+            case .gone, .incompatible, .initFailed: NXColor.danger
             case .waiting:   NXColor.amber
             }
         }
@@ -1155,6 +1139,11 @@ enum NXFrameProbe {
         let pageSize: Int
         /// 距引擎最后一次发布是否在 2s 内（超过即视为停播，不拿陈帧冒充实时画面）。
         let isFresh: Bool
+
+        var fpsText: String {
+            guard isFresh, frameSeq > 0, fpsMilli > 0 else { return "— Hz" }
+            return String(format: "%.0f Hz", Double(fpsMilli) / 1000.0)
+        }
     }
 
     /// 只读头部：不做任何像素拷贝。用于 4Hz 轮询里判断「有没有新帧」。
@@ -1173,6 +1162,8 @@ enum NXFrameProbe {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         // publishedNs == 0 表示引擎从未发布过；差值用 &- 防时钟回绕下溢。
         let isFresh = publishedNs > 0 && nowNs &- publishedNs < 2_000_000_000
+        guard let pageSize = Int(exactly: base.load(fromByteOffset: 72, as: UInt64.self)),
+              pageSize <= size - pixelsOffset else { return nil }
 
         return FrameSample(
             width: Int(base.load(fromByteOffset: 24, as: UInt32.self)),
@@ -1180,7 +1171,7 @@ enum NXFrameProbe {
             activePage: Int(base.load(fromByteOffset: 36, as: UInt32.self)),
             frameSeq: base.load(fromByteOffset: 40, as: UInt64.self),
             fpsMilli: base.load(fromByteOffset: 64, as: UInt32.self),
-            pageSize: Int(base.load(fromByteOffset: 72, as: UInt64.self)),
+            pageSize: pageSize,
             isFresh: isFresh
         )
     }

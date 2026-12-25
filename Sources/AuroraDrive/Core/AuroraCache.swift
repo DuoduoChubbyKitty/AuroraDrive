@@ -178,7 +178,7 @@ final class AuroraCache<Key: Hashable & Sendable, Value>: @unchecked Sendable {
         let bornAt: Double
         /// 写入时的世代号
         let gen: UInt64
-        var prev: Node?
+        weak var prev: Node?
         var next: Node?
 
         init(key: Key, value: Value, cost: Int, bornAt: Double, gen: UInt64) {
@@ -200,6 +200,8 @@ final class AuroraCache<Key: Hashable & Sendable, Value>: @unchecked Sendable {
         var tail: Node?
         var bytes = 0
         var generation: UInt64 = 0
+        // Also changes on clears that intentionally preserve the public generation.
+        var invalidationEpoch: UInt64 = 0
 
         var hits = 0
         var misses = 0
@@ -292,14 +294,14 @@ final class AuroraCache<Key: Hashable & Sendable, Value>: @unchecked Sendable {
         guard Self.enabled else { return compute() }   // A/B 直通
 
         let t0 = CACurrentMediaTime()
-        let now = t0
-
         // ── 快路径：查表（持锁）──
         var hitValue: Value?
+        var epoch: UInt64 = 0
         state.withLockUnchecked { s in
             s.lookupCount += 1
+            epoch = s.invalidationEpoch
             if let n = s.map[key] {
-                if let ttl, now - n.bornAt > ttl {
+                if let ttl, CACurrentMediaTime() - n.bornAt > ttl {
                     remove(n, &s)
                     s.expirations += 1
                 } else if n.gen != s.generation {
@@ -309,19 +311,20 @@ final class AuroraCache<Key: Hashable & Sendable, Value>: @unchecked Sendable {
                     moveToFront(n, &s)
                     s.hits += 1
                     hitValue = n.value
+                    s.lookupTotalMs += (CACurrentMediaTime() - t0) * 1000
                 }
             }
         }
-        if let v = hitValue {
-            state.withLockUnchecked { $0.lookupTotalMs += (CACurrentMediaTime() - t0) * 1000 }
-            return v
-        }
+        if let v = hitValue { return v }
 
         // ── 慢路径：算 + 写（compute 在锁外）──
         let fresh = compute()
-        insert(fresh, for: key)
-
+        let cost = costOf(fresh)
         state.withLockUnchecked { s in
+            // An invalidation or a newer insertion wins over a late computation.
+            if s.invalidationEpoch == epoch, s.map[key] == nil {
+                insertLocked(fresh, for: key, cost: cost, into: &s)
+            }
             s.misses += 1
             s.lookupTotalMs += (CACurrentMediaTime() - t0) * 1000
         }
@@ -346,13 +349,26 @@ final class AuroraCache<Key: Hashable & Sendable, Value>: @unchecked Sendable {
         let c = costOf(value)
         state.withLockUnchecked { s in
             if let old = s.map[key] { remove(old, &s) }
-            let n = Node(key: key, value: value, cost: c,
-                         bornAt: CACurrentMediaTime(), gen: s.generation)
-            s.map[key] = n
-            s.bytes += c
-            pushFront(n, &s)
-            evictIfNeeded(&s)
+            insertLocked(value, for: key, cost: c, into: &s)
         }
+    }
+
+    private func insertLocked(_ value: Value, for key: Key, cost: Int, into s: inout State) {
+        let cost = max(0, cost)
+        let budget = costLimit > 0 ? costLimit : Int.max
+        // An uncacheable item must not flush the working set. Subtract before adding
+        // so even an extreme caller-provided cost cannot overflow the byte counter.
+        guard cost <= budget else { return }
+        while s.map.count >= capacity || s.bytes > budget - cost {
+            guard let victim = s.tail else { break }
+            remove(victim, &s)
+            s.evictions += 1
+        }
+        let n = Node(key: key, value: value, cost: cost,
+                     bornAt: CACurrentMediaTime(), gen: s.generation)
+        s.map[key] = n
+        s.bytes += n.cost
+        pushFront(n, &s)
     }
 
     // MARK: - 失效
@@ -360,6 +376,7 @@ final class AuroraCache<Key: Hashable & Sendable, Value>: @unchecked Sendable {
     /// 按条件失效（会遍历全部键；只在配置变更这类低频场合用）。
     func invalidate(where predicate: (Key) -> Bool) {
         state.withLockUnchecked { s in
+            s.invalidationEpoch &+= 1
             // 先收集再删：遍历中改字典是未定义行为
             let doomed = s.map.keys.filter(predicate)
             for k in doomed { if let n = s.map[k] { remove(n, &s) } }
@@ -369,12 +386,15 @@ final class AuroraCache<Key: Hashable & Sendable, Value>: @unchecked Sendable {
     /// 清空全部条目（**保留指标与世代号** —— 指标是累计量，不该被清空重置，
     /// 否则"压力清空"之后命中率会假装回到 100%）。
     func invalidateAll() {
-        state.withLockUnchecked { s in
-            s.map.removeAll(keepingCapacity: false)
-            s.head = nil
-            s.tail = nil
-            s.bytes = 0
-        }
+        state.withLockUnchecked { clearLocked(&$0) }
+    }
+
+    private func clearLocked(_ s: inout State) {
+        s.invalidationEpoch &+= 1
+        s.head = nil
+        s.tail = nil
+        s.map.removeAll(keepingCapacity: false)
+        s.bytes = 0
     }
 
     /// 数据换版：世代号 +1 → 全部旧条目**惰性失效**（O(1)，不遍历）。
@@ -383,7 +403,10 @@ final class AuroraCache<Key: Hashable & Sendable, Value>: @unchecked Sendable {
     /// 与"正在被读的旧数据"混在一起；而世代号是**记录级**的，
     /// 旧记录在下一次被访问时才丢弃，不存在竞态窗口。
     func invalidateGeneration() {
-        state.withLockUnchecked { $0.generation &+= 1 }
+        state.withLockUnchecked { s in
+            s.generation &+= 1
+            s.invalidationEpoch &+= 1
+        }
     }
 
     /// 当前世代号（供调用方在日志里对账）
@@ -478,14 +501,6 @@ final class AuroraCache<Key: Hashable & Sendable, Value>: @unchecked Sendable {
         s.bytes -= n.cost
     }
 
-    private func evictIfNeeded(_ s: inout State) {
-        while s.map.count > capacity || (costLimit > 0 && s.bytes > costLimit) {
-            guard let victim = s.tail else { break }   // 空表，防死循环
-            remove(victim, &s)
-            s.evictions += 1
-        }
-    }
-
     // MARK: - 系统集成
 
     private func installMemoryPressureSource() {
@@ -497,10 +512,7 @@ final class AuroraCache<Key: Hashable & Sendable, Value>: @unchecked Sendable {
             // 不调 invalidateAll()：要顺带把 pressureFlushes 计上，
             // 否则"被系统清空过几次"这个关键事实在指标里看不见。
             self.state.withLockUnchecked { s in
-                s.map.removeAll(keepingCapacity: false)
-                s.head = nil
-                s.tail = nil
-                s.bytes = 0
+                self.clearLocked(&s)
                 s.pressureFlushes += 1
             }
         }

@@ -54,6 +54,7 @@ public final class NXMiniMapPlayer {
 
     /// 玩家当前位置（13056 地图像素）。nil = 未定位。
     public var position: CGPoint?
+    public internal(set) var isStale = false
     /// 朝向（弧度，屏幕坐标：0 = 指向右，正值顺时针即屏幕向下）。
     /// nil = 未知朝向（画圆点不画箭头）。
     public var heading: Double?
@@ -65,12 +66,6 @@ public final class NXMiniMapPlayer {
 
 struct NXRealMiniMap: View {
     @State private var store = NXMapStore.shared
-    /// 路网是否已同步加载完成。
-    ///
-    /// 【为什么需要这个 @State】`NXMapRoadStore` **不是** `@Observable`，
-    /// 加载完不会触发视图重绘。若 Hub 打开前数据已就绪，首帧就会画 content
-    /// （此时路网还是空的），之后路网到位也没有回调来重画。用它翻一次强制重绘。
-    @State private var roadsReady = false
     /// 玩家位置状态（共享 @Observable）。在 body 里读 `player.position` 会自动
     /// 注册观察 → 玩家移动时视口跟着平移。
     @State private var player = NXMiniMapPlayer.shared
@@ -92,17 +87,14 @@ struct NXRealMiniMap: View {
     var body: some View {
         ZStack {
             Color(red: 0.03, green: 0.04, blue: 0.07)
-            if let pos = player.position {
+            if let pos = player.position, NXMapViewport.contains(x: pos.x, y: pos.y) {
                 localView(center: pos)
             } else {
                 waitingForFix
             }
         }
         .onAppear {
-            // 路网先行同步加载（route_graph.json 仅 ~100KB，一次性几毫秒）：
-            // 点位数据是异步的，isReady 翻转触发重绘那一刻路网必须已就位。
-            NXMapRoadStore.shared.ensureLoadedSync()
-            roadsReady = true
+            NXMapRoadStore.shared.ensureLoaded()
             store.ensureLoaded()
         }
         // 尺寸完全交给父容器（NextHubView 决定 88 / 132 / 140 pt），本组件不写死。
@@ -113,20 +105,16 @@ struct NXRealMiniMap: View {
     // MARK: - 已定位：局部视图
 
     private func localView(center: CGPoint) -> some View {
-        Canvas { ctx, size in
-            let inset: CGFloat = 4
-            let w = size.width - inset * 2
-            let h = size.height - inset * 2
-            guard w > 4, h > 4 else { return }
-
-            let span = Self.localSpanPx
-            let cx = Double(center.x), cy = Double(center.y)
-            // 局部视口：以玩家为中心的见方区域（地图像素）
-            let left = cx - span / 2
-            let top = cy - span / 2
-            func sx(_ mx: Double) -> CGFloat { inset + CGFloat((mx - left) / span) * w }
-            func sy(_ my: Double) -> CGFloat { inset + CGFloat((my - top) / span) * h }
-            let viewRect = CGRect(x: left, y: top, width: span, height: span)
+        // Register dependencies while building the view, before Canvas draws.
+        let roads = NXMapRoadStore.shared.polylines
+        let points = store.points
+        let groupColors = store.groupColors
+        let heading = player.heading
+        let markerColor = player.isStale ? NXColor.amber : NXColor.accent
+        let ready = store.isReady
+        return Canvas { ctx, size in
+            guard let view = NXMapViewport(center: center, size: size, span: Self.localSpanPx) else { return }
+            let viewRect = view.visibleRect
 
             // ══════════════════════════════════════════════════════════════
             // ── 底图瓦片（最下层）：models/map_tiles/{x}_{y}.png ──
@@ -136,18 +124,9 @@ struct NXRealMiniMap: View {
             // 调色对齐大地图 `NextMapOverlay.swift`：brightness 0.16 / contrast 1.286
             // （≈gamma 0.70）——「先照大地图参数，看着太暗再由 root lead 定」。
             let tileSide = NXMapTileStore.tileSide          // 544
-            let gridMax = NXMapTileStore.gridSide - 1       // 23
-            let minTX = max(0, Int(floor(left / tileSide)))
-            let maxTX = min(gridMax, Int(floor((left + span) / tileSide)))
-            let minTY = max(0, Int(floor(top / tileSide)))
-            let maxTY = min(gridMax, Int(floor((top + span) / tileSide)))
-            // 索引夹成合法区间（`ClosedRange` 在下界>上界时是运行时崩溃，
-            // 不是画错）。倒置时不画瓦片，绝不崩。
-            let txHi = max(minTX, maxTX)
-            let tyHi = max(minTY, maxTY)
-            let hasTiles = maxTX >= minTX && maxTY >= minTY
-
-            if hasTiles {
+            let xs = view.tileRange(viewRect.minX, viewRect.maxX)
+            let ys = view.tileRange(viewRect.minY, viewRect.maxY)
+            if ready, !xs.isEmpty, !ys.isEmpty {
                 // 整层一次施加滤镜（brightness 0.16 / contrast 1.286，对齐大地图）。
                 // 为什么包一层 drawLayer 而不是逐张瓦片加滤镜：
                 //   ① 滤镜只作用于 drawLayer 内的绘制内容，这是 GraphicsContext
@@ -158,22 +137,17 @@ struct NXRealMiniMap: View {
                 ctx.drawLayer { layer in
                     layer.addFilter(.brightness(0.16))
                     layer.addFilter(.contrast(1.286))
-                    for ty in minTY...tyHi {
-                        for tx in minTX...txHi {
+                    for ty in ys {
+                        for tx in xs {
                             guard let cg = NXMapTileStore.shared.image(tileX: tx, tileY: ty) else {
                                 continue   // 缺片留底色，不伪造
                             }
                             // 瓦片左上角在地图像素空间的位置 → 画布坐标
                             let tileLeft = Double(tx) * tileSide
                             let tileTop = Double(ty) * tileSide
-                            let x0 = inset + CGFloat((tileLeft - left) / span) * w
-                            let y0 = inset + CGFloat((tileTop - top) / span) * h
-                            let sideOnScreen = CGFloat(tileSide / span) * w
-                            let rect = CGRect(x: x0, y: y0,
-                                              width: sideOnScreen, height: sideOnScreen)
-                            // 只在画布内有交集时才画（Canvas 不自动裁）
-                            guard rect.maxX > 0, rect.minX < size.width,
-                                  rect.maxY > 0, rect.minY < size.height else { continue }
+                            let origin = view.project(CGPoint(x: tileLeft, y: tileTop))
+                            let side = tileSide * view.scale
+                            let rect = CGRect(origin: origin, size: CGSize(width: side, height: side))
                             layer.draw(Image(decorative: cg, scale: 1), in: rect)
                         }
                     }
@@ -181,14 +155,13 @@ struct NXRealMiniMap: View {
             }
 
             // ── 路网（只画视口内）：白细线当"地面" ──
-            let roads = NXMapRoadStore.shared
-            if roadsReady, roads.isReady {
+            if !roads.isEmpty {
                 var path = Path()
-                for line in roads.visible(in: viewRect) {
+                for line in roads where line.box.intersects(viewRect) {
                     guard let first = line.points.first else { continue }
-                    path.move(to: CGPoint(x: sx(Double(first.x)), y: sy(Double(first.y))))
+                    path.move(to: view.project(first))
                     for p in line.points.dropFirst() {
-                        path.addLine(to: CGPoint(x: sx(Double(p.x)), y: sy(Double(p.y))))
+                        path.addLine(to: view.project(p))
                     }
                 }
                 ctx.stroke(path, with: .color(Color.white.opacity(0.16)),
@@ -196,15 +169,13 @@ struct NXRealMiniMap: View {
             }
 
             // ── 点位（只画视口内的附近点，组色来自 map_categories.json）──
-            let groupColors = Dictionary(
-                store.groups.map { ($0.id, $0.color) },
-                uniquingKeysWith: { first, _ in first })
-            let half = span / 2
             let r: CGFloat = 2.4
-            for p in store.points where
-                abs(p.mapX - cx) <= half && abs(p.mapY - cy) <= half {
+            for p in points {
+                let mapPoint = CGPoint(x: p.mapX, y: p.mapY)
+                guard viewRect.contains(mapPoint) else { continue }
+                let pt = view.project(mapPoint)
                 let color = groupColors[p.group] ?? NXColor.accent
-                let rect = CGRect(x: sx(p.mapX) - r, y: sy(p.mapY) - r,
+                let rect = CGRect(x: pt.x - r, y: pt.y - r,
                                   width: r * 2, height: r * 2)
                 ctx.fill(Path(ellipseIn: rect), with: .color(color.opacity(0.95)))
                 ctx.stroke(Path(ellipseIn: rect), with: .color(.black.opacity(0.35)),
@@ -216,9 +187,9 @@ struct NXRealMiniMap: View {
             // 光晕
             ctx.fill(Path(ellipseIn: CGRect(x: centerPt.x - 8, y: centerPt.y - 8,
                                             width: 16, height: 16)),
-                     with: .color(NXColor.accent.opacity(0.18)))
+                     with: .color(markerColor.opacity(0.18)))
             // 朝向箭头（heading 已知时）或圆点（未知）
-            if let heading = player.heading {
+            if let heading, heading.isFinite {
                 var tri = Path()
                 // 显式用 Double 做三角运算再转 CGFloat：避免 CGFloat×Double 混算
                 // 依赖隐式转换（SE-0307），类型推导更稳。
@@ -229,15 +200,15 @@ struct NXRealMiniMap: View {
                 tri.addLine(to: CGPoint(x: cxd, y: cyd))
                 tri.addLine(to: CGPoint(x: cxd + R * cos(a1), y: cyd + R * sin(a1)))
                 tri.closeSubpath()
-                ctx.fill(tri, with: .color(NXColor.accent))
+                ctx.fill(tri, with: .color(markerColor))
                 ctx.stroke(tri, with: .color(NXColor.space0.opacity(0.6)), lineWidth: 0.8)
             } else {
                 ctx.fill(Path(ellipseIn: CGRect(x: centerPt.x - 3.5, y: centerPt.y - 3.5,
                                                 width: 7, height: 7)),
-                         with: .color(NXColor.accent))
+                         with: .color(markerColor))
                 ctx.stroke(Path(ellipseIn: CGRect(x: centerPt.x - 5.5, y: centerPt.y - 5.5,
                                                   width: 11, height: 11)),
-                           with: .color(NXColor.accent.opacity(0.5)), lineWidth: 1)
+                           with: .color(markerColor.opacity(0.5)), lineWidth: 1)
             }
         }
         .allowsHitTesting(false)
@@ -264,7 +235,7 @@ struct NXRealMiniMap: View {
         switch locateRuntime.state {
         case .unavailable, .gone, .incompatible:
             return "定位未启动"
-        case .waiting, .ready, .stale, .dataStale, .invalidFrame:
+        case .waiting, .ready, .stale, .dataStale, .invalidFrame, .initFailed:
             return "正在连接"
         }
     }
@@ -280,6 +251,8 @@ struct NXRealMiniMap: View {
             return "版本不兼容"
         case .waiting:
             return "正在连接，等待定位数据"
+        case .initFailed:
+            return "定位通道初始化失败"
         case .ready:
             return "已连接，暂无有效定位"
         case .stale, .dataStale:

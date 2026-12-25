@@ -27,6 +27,36 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 
+/// Both maps use the long screen edge for the span. Crop the short edge without stretching it.
+struct NXMapViewport {
+    static let extent = 13056.0
+    static func contains(x: Double, y: Double) -> Bool {
+        x >= 0 && x < extent && y >= 0 && y < extent
+    }
+
+    let scale: CGFloat
+    let visibleRect: CGRect
+
+    init?(center: CGPoint, size: CGSize, span: Double) {
+        guard center.x.isFinite, center.y.isFinite, size.width > 0, size.height > 0,
+              size.width.isFinite, size.height.isFinite, span.isFinite, span > 0 else { return nil }
+        scale = max(size.width, size.height) / span
+        let w = size.width / scale, h = size.height / scale
+        visibleRect = CGRect(x: center.x - w / 2, y: center.y - h / 2, width: w, height: h)
+    }
+
+    func project(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: (point.x - visibleRect.minX) * scale, y: (point.y - visibleRect.minY) * scale)
+    }
+
+    func tileRange(_ lower: CGFloat, _ upper: CGFloat) -> Range<Int> {
+        let side = NXMapTileStore.tileSide
+        let lo = Int(floor(min(Self.extent, max(0, lower)) / side))
+        let hi = Int(ceil(min(Self.extent, max(0, upper)) / side))
+        return lo..<max(lo, hi)
+    }
+}
+
 // MARK: - 数据模型
 
 /// 一个地图点位（只保留渲染需要的字段）。
@@ -223,7 +253,10 @@ final class NXMapStore {
 
     // ── 数据 ──
     private(set) var points: [NXMapPoint] = []
+    private(set) var districtNames: [String] = []
+    private var byDistrict: [String: [NXMapPoint]] = [:]
     private(set) var groups: [NXMapGroup] = []
+    private(set) var groupColors: [String: Color] = [:]
     private(set) var categories: [NXMapCategory] = []
     /// 分类 id → 图标文件名（来自 `map_icon_map.json` 的 map 字段）
     private(set) var iconFiles: [String: String] = [:]
@@ -273,6 +306,7 @@ final class NXMapStore {
 
     private struct LoadResult {
         var points: [NXMapPoint] = []
+        var byDistrict: [String: [NXMapPoint]] = [:]
         var groups: [NXMapGroup] = []
         var categories: [NXMapCategory] = []
         var iconFiles: [String: String] = [:]
@@ -284,7 +318,12 @@ final class NXMapStore {
 
     private func apply(_ r: LoadResult) {
         points = r.points
+        byDistrict = r.byDistrict
+        districtNames = r.byDistrict.keys.filter { !$0.isEmpty && $0 != "全地图" }.sorted {
+            $0.localizedStandardCompare($1) == .orderedAscending
+        }
         groups = r.groups.sorted { $0.order < $1.order }
+        groupColors = Dictionary(groups.map { ($0.id, $0.color) }, uniquingKeysWith: { first, _ in first })
         categories = r.categories
         iconFiles = r.iconFiles
         locationsPath = r.path
@@ -342,7 +381,8 @@ final class NXMapStore {
         pts.reserveCapacity(raw.count)
         for item in raw {
             guard let mx = (item["mapX"] as? NSNumber)?.doubleValue,
-                  let my = (item["mapY"] as? NSNumber)?.doubleValue else { continue }
+                  let my = (item["mapY"] as? NSNumber)?.doubleValue,
+                  NXMapViewport.contains(x: mx, y: my) else { continue }
             let name = (item["name"] as? String) ?? ""
             let category = (item["category"] as? String) ?? "landmark"
             let id = (item["id"] as? String)
@@ -360,6 +400,7 @@ final class NXMapStore {
             ))
         }
         r.points = pts
+        r.byDistrict = Dictionary(grouping: pts, by: \.district)
         r.path = locationsURL.path
         r.root = root
 
@@ -475,14 +516,13 @@ final class NXMapStore {
     /// 按区域筛选（`district` 精确匹配；「全地图」/ nil = 不过滤）。
     func points(inDistrict district: String?) -> [NXMapPoint] {
         guard let district, district != "全地图" else { return points }
-        return points.filter { $0.district == district }
+        return byDistrict[district] ?? []
     }
 
     /// 按组过滤（**必须在聚类前调用**，理由见 NXMapClusterer.cluster 参数说明）。
     func points(inDistrict district: String?, enabledGroups: Set<String>) -> [NXMapPoint] {
-        let base = points(inDistrict: district)
         guard !enabledGroups.isEmpty else { return [] }
-        return base.filter { enabledGroups.contains($0.group) }
+        return points(inDistrict: district).filter { enabledGroups.contains($0.group) }
     }
 }
 
@@ -524,12 +564,15 @@ final class NXMapTileStore {
     static let shared = NXMapTileStore()
 
     /// 瓦片边长（源图像素）。13056 / 544 = 24，整除。
-    static let tileSide: Double = 544
+    nonisolated static let tileSide: Double = 544
     /// 网格边长（24×24）
     static let gridSide: Int = 24
 
-    /// 文件名 → 已解码位图（nil = 已确认缺失，负缓存）
-    private var cache: [String: CGImage?] = [:]
+    // A full pan can touch all 576 tiles. Keep two viewports plus some drag margin.
+    static let capacity = 64
+    private var cache: [Int: (image: CGImage, lastUse: UInt64)] = [:]
+    private var misses: Set<Int> = []
+    private var access: UInt64 = 0
     private var directory: URL?
     private var configured = false
 
@@ -582,22 +625,30 @@ final class NXMapTileStore {
         guard let directory,
               tileX >= 0, tileX < Self.gridSide,
               tileY >= 0, tileY < Self.gridSide else { return nil }
-        let key = "\(tileX)_\(tileY)"
-        if let hit = cache[key] { return hit }
-        let url = directory.appendingPathComponent("\(key).png")
+        let key = tileY * Self.gridSide + tileX
+        access &+= 1
+        if let hit = cache[key] {
+            cache[key]?.lastUse = access
+            return hit.image
+        }
+        guard !misses.contains(key) else { return nil }
+        let url = directory.appendingPathComponent("\(tileX)_\(tileY).png")
         guard let img = NSImage(contentsOf: url),
               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            cache[key] = nil
+            misses.insert(key)
             missingCount += 1
             return nil
         }
-        cache[key] = cg
+        if cache.count >= Self.capacity, let oldest = cache.min(by: { $0.value.lastUse < $1.value.lastUse }) {
+            cache.removeValue(forKey: oldest.key)
+        }
+        cache[key] = (cg, access)
         loadedCount += 1
         return cg
     }
 
     /// 当前缓存占用（诊断用）
-    var cachedTileCount: Int { cache.values.compactMap { $0 }.count }
+    var cachedTileCount: Int { cache.count }
 
     var metricsLine: String {
         "底图瓦片：已载 \(loadedCount) · 缺 \(missingCount) · 缓存 \(cachedTileCount) 张"

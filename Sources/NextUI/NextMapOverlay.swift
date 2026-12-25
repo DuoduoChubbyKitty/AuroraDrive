@@ -43,6 +43,7 @@ struct NXMapOverlay: View {
     @State private var spanPx: Double = 0
     /// 拖动起点（用 .gesture 的增量，不用 offset，保证与底图同一套几何）
     @State private var dragStart: CGPoint?
+    @State private var waitingForFirstFix = true
 
     // ── 筛选状态 ──
     /// 已启用（显示中）的组 id
@@ -71,12 +72,7 @@ struct NXMapOverlay: View {
     private static let baseMapBrightness: Double = 0.16
     private static let baseMapContrast: Double = 1.286
 
-    /// 诊断输出只打一次（与旧实现 `RoadOverlayLayer.diag` 同一套做法）。
-    ///
-    /// 用 `nonisolated(unsafe)` 而不是 `@MainActor`：仅渲染路径读写，且只为
-    /// 「打前 4 次」，无实际竞争。写法与 `MapLayers.swift:424` 的
-    /// `RoadOverlayLayer.diagCount` 一致 —— 沿用项目既有做法，不另立一套。
-    nonisolated(unsafe) private static var diagCount = 0
+    private static var diagCount = 0
 
     /// 打一次地图渲染诊断，供验收核对「点位数量」。
     ///
@@ -85,12 +81,12 @@ struct NXMapOverlay: View {
     @MainActor
     @discardableResult
     private static func diagOnce(total: Int, filtered: Int, inViewport: Int,
-                                 clusters: Int, clusterSum: Int,
+                                 clusters: Int, clusterSum: @autoclosure () -> Int,
                                  spanPx: Double, viewWidth: Double) -> Int {
         guard diagCount < 4 else { return 0 }
         diagCount += 1
         NSLog("[NXMAP-DIAG] 总点位=%d 筛选后=%d 视口内=%d 聚团=%d 聚团成员合计=%d span=%.0fpx 画布宽=%.0fpt %@ %@",
-              total, filtered, inViewport, clusters, clusterSum, spanPx, viewWidth,
+              total, filtered, inViewport, clusters, clusterSum(), spanPx, viewWidth,
               NXMapTileStore.shared.metricsLine as NSString,
               NXMapIconStore.shared.metricsLine as NSString)
         return 1
@@ -128,8 +124,9 @@ struct NXMapOverlay: View {
     private static let defaultSpanPx: Double = 1967
 
     var body: some View {
+        let filtered = filteredPoints
         VStack(spacing: 0) {
-            topBar
+            topBar(count: filtered.count)
             // 左栏宽度随窗口自适应（2026-12-03 lead 批准修缺陷 1+3）：
             // 1280 宽时仍是 232pt（与改动前**逐像素一致**），窄窗口按 20% 收窄，
             // 下限 186pt（再窄两列网格会挤不下「新赫兰德 / 455 点」）。
@@ -140,7 +137,7 @@ struct NXMapOverlay: View {
                 let leftWidth = Self.sidebarWidth(for: geo.size.width)
                 HStack(spacing: 0) {
                     filterBar(width: leftWidth)
-                    canvas
+                    canvas(points: filtered)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
             }
@@ -150,9 +147,6 @@ struct NXMapOverlay: View {
             // 异步加载（真机路径）：数据到位后 isReady 翻转，视图自动重算
             store.ensureLoaded()
             roads.ensureLoaded()
-            if enabledGroups.isEmpty {
-                enabledGroups = Set(store.groups.filter(\.defaultOn).map(\.id))
-            }
         }
     }
 
@@ -173,7 +167,7 @@ struct NXMapOverlay: View {
 
     // MARK: - 顶栏
 
-    private var topBar: some View {
+    private func topBar(count: Int) -> some View {
         HStack(spacing: 7) {
             Button(action: onClose) {
                 HStack(spacing: 4) {
@@ -215,7 +209,7 @@ struct NXMapOverlay: View {
                 NXChip(text: locateText,
                        dot: locateText.contains("已锁定") ? NXColor.ok : NXColor.textTertiary)
             }
-            NXChip(text: "\(model.region) · \(filteredPoints.count) 点")
+            NXChip(text: "\(district ?? "全地图") · \(count) 点")
         }
         .padding(.horizontal, 12)
         .frame(height: 50)
@@ -246,8 +240,8 @@ struct NXMapOverlay: View {
                     .foregroundStyle(NXColor.textTertiary)
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                     regionButton(name: "全地图", points: store.points.count)
-                    ForEach(store.groups.prefix(3)) { g in
-                        regionButton(name: g.label, points: g.count)
+                    ForEach(store.districtNames, id: \.self) { name in
+                        regionButton(name: name, points: store.points(inDistrict: name).count)
                     }
                 }
 
@@ -293,6 +287,18 @@ struct NXMapOverlay: View {
         return Button {
             district = (name == "全地图") ? nil : name
             model.region = name
+            model.selectedRegion = name
+            waitingForFirstFix = district == nil
+            if district == nil {
+                centerX = store.dataCenter.x
+                centerY = store.dataCenter.y
+                centerOnFirstFix()
+            } else {
+                let local = store.points(inDistrict: name)
+                guard !local.isEmpty else { return }
+                centerX = local.reduce(0) { $0 + $1.mapX } / Double(local.count)
+                centerY = local.reduce(0) { $0 + $1.mapY } / Double(local.count)
+            }
         } label: {
             VStack(alignment: .leading, spacing: 1) {
                 Text(name).font(.system(size: NXFont.micro, weight: .medium))
@@ -350,21 +356,20 @@ struct NXMapOverlay: View {
 
     // MARK: - 画布
 
-    private var canvas: some View {
+    private func canvas(points: [NXMapPoint]) -> some View {
         GeometryReader { geo in
             let w = geo.size.width, h = geo.size.height
-            // cover：取长边为基准铺满（与旧 UI MapTileImage 同一套几何）
-            let side = max(w, h)
+            let center = CGPoint(x: centerX, y: centerY)
 
             ZStack {
                 // 底色：数据未就绪时也有稳定背景，不闪黑
                 Color(red: 0.03, green: 0.04, blue: 0.08)
 
-                if store.isReady, spanPx > 0 {
-                    tileLayer(side: side, w: w, h: h)
-                    roadLayer(w: w, h: h)
-                    markerLayer(w: w, h: h)
-                    egoLayer(w: w, h: h)
+                if store.isReady, let view = NXMapViewport(center: center, size: geo.size, span: spanPx) {
+                    tileLayer(view)
+                    roadLayer(view)
+                    markerLayer(view, points: points)
+                    NXMapPositionLayer(viewport: view)
                 }
 
                 legendOverlay
@@ -378,11 +383,23 @@ struct NXMapOverlay: View {
             .clipped()
             .contentShape(Rectangle())
             .gesture(dragGesture(w: w, h: h))
-            .onAppear { seedViewportIfNeeded() }
-            .onChange(of: store.isReady) { _, ready in
-                if ready { seedViewportIfNeeded() }
+            .onChange(of: store.isReady, initial: true) { _, ready in
+                if ready {
+                    seedViewportIfNeeded()
+                    centerOnFirstFix()
+                }
+            }
+            .onChange(of: waitingForFirstFix && NXMiniMapPlayer.shared.position != nil) { _, available in
+                if available { centerOnFirstFix() }
             }
         }
+    }
+
+    private func centerOnFirstFix() {
+        guard waitingForFirstFix, viewportReady, let p = NXMiniMapPlayer.shared.position else { return }
+        centerX = p.x
+        centerY = p.y
+        waitingForFirstFix = false
     }
 
     /// 首次数据就绪后把视口放到点位分布中心（否则开图可能落在空白角落）
@@ -400,52 +417,25 @@ struct NXMapOverlay: View {
     // ── 底图瓦片 ──
 
     /// 按视口只取覆盖到的瓦片（24×24 网格），避免解码整张 13056²（≈650MB）。
-    private func tileLayer(side: CGFloat, w: CGFloat, h: CGFloat) -> some View {
-        let k = side / CGFloat(spanPx)
-        let originX = (w - side) / 2, originY = (h - side) / 2
-        let left = centerX - spanPx / 2
-        let top = centerY - spanPx / 2
+    private func tileLayer(_ view: NXMapViewport) -> some View {
+        let rect = view.visibleRect
         let tile = NXMapTileStore.tileSide
-
-        let minTX = max(0, Int(floor(left / tile)))
-        let maxTX = min(NXMapTileStore.gridSide - 1, Int(floor((left + spanPx) / tile)))
-        let minTY = max(0, Int(floor(top / tile)))
-        let maxTY = min(NXMapTileStore.gridSide - 1, Int(floor((top + spanPx) / tile)))
-
-        // ⚠️ 区间倒置防御（`ClosedRange` 在 `upperBound < lowerBound` 时是
-        // **运行时崩溃**，不是画错，所以必须让区间**构造出来就是合法的**）。
-        // 视口被拖到地图外、或将来接缩放时 spanPx 极端变小，都可能让
-        // minTX > maxTX。
-        //
-        // 【第一版写错过，记在这里】我用 `minTX...max(0, ... ? maxTX : minTX-1)`
-        // 想把倒置夹成"空区间"，但 `maxTX < minTX` 时它会算出 `5...4` ——
-        // **依然非法**，照样崩。空区间在 `ClosedRange` 里根本不存在，
-        // 唯一正确做法是让上界恒 ≥ 下界，再用 `hasTiles` 决定画不画。
-        let xHi = max(minTX, maxTX)
-        let yHi = max(minTY, maxTY)
-        let xRange = minTX...xHi
-        let yRange = minTY...yHi
-        let hasTiles = maxTX >= minTX && maxTY >= minTY
+        let xRange = view.tileRange(rect.minX, rect.maxX)
+        let yRange = view.tileRange(rect.minY, rect.maxY)
+        let tileScreen = tile * view.scale
 
         return ZStack {
-            if hasTiles {
-                ForEach(yRange, id: \.self) { ty in
-                    ForEach(xRange, id: \.self) { tx in
-                        if let cg = NXMapTileStore.shared.image(tileX: tx, tileY: ty) {
-                            let tileScreen = tile * k
-                            Image(decorative: cg, scale: 1)
-                                .resizable()
-                                .interpolation(.high)
-                                .frame(width: tileScreen, height: tileScreen)
-                                // 底图调色：与旧 UI 同参（见 baseMapBrightness 注释）。
-                                // 只作用在已裁好的 544² 小瓦片上，成本可忽略。
-                                .brightness(Self.baseMapBrightness)
-                                .contrast(Self.baseMapContrast)
-                                .position(
-                                    x: originX + (Double(tx) * tile - left) * k + tileScreen / 2,
-                                    y: originY + (Double(ty) * tile - top) * k + tileScreen / 2
-                                )
-                        }
+            ForEach(yRange, id: \.self) { ty in
+                ForEach(xRange, id: \.self) { tx in
+                    if let cg = NXMapTileStore.shared.image(tileX: tx, tileY: ty) {
+                        let center = CGPoint(x: (Double(tx) + 0.5) * tile, y: (Double(ty) + 0.5) * tile)
+                        Image(decorative: cg, scale: 1)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: tileScreen, height: tileScreen)
+                            .brightness(Self.baseMapBrightness)
+                            .contrast(Self.baseMapContrast)
+                            .position(view.project(center))
                     }
                 }
             }
@@ -454,25 +444,17 @@ struct NXMapOverlay: View {
 
     // ── 路网 ──
 
-    private func roadLayer(w: CGFloat, h: CGFloat) -> some View {
-        let side = max(w, h)
-        let k = side / CGFloat(spanPx)
-        let originX = (w - side) / 2, originY = (h - side) / 2
-        let left = centerX - spanPx / 2
-        let top = centerY - spanPx / 2
-        let rect = CGRect(x: left, y: top, width: spanPx, height: spanPx)
-        let visible = roads.visible(in: rect)
+    private func roadLayer(_ view: NXMapViewport) -> some View {
+        let visible = roads.visible(in: view.visibleRect)
 
         return Canvas { ctx, _ in
             guard !visible.isEmpty else { return }
             var path = Path()
             for line in visible {
                 guard let first = line.points.first else { continue }
-                path.move(to: CGPoint(x: originX + (Double(first.x) - left) * k,
-                                      y: originY + (Double(first.y) - top) * k))
+                path.move(to: view.project(first))
                 for p in line.points.dropFirst() {
-                    path.addLine(to: CGPoint(x: originX + (Double(p.x) - left) * k,
-                                             y: originY + (Double(p.y) - top) * k))
+                    path.addLine(to: view.project(p))
                 }
             }
             // 极光青玉：与 NXColor.accent 同色，低不透明度作为"地面"
@@ -484,12 +466,9 @@ struct NXMapOverlay: View {
 
     // ── 点位（聚类）──
 
-    private func markerLayer(w: CGFloat, h: CGFloat) -> some View {
-        let side = max(w, h)
-        let k = side / CGFloat(spanPx)
-        let originX = (w - side) / 2, originY = (h - side) / 2
-        let left = centerX - spanPx / 2
-        let top = centerY - spanPx / 2
+    private func markerLayer(_ view: NXMapViewport, points: [NXMapPoint]) -> some View {
+        let colors = store.groupColors
+        let side = spanPx * view.scale
 
         // ══════════════════════════════════════════════════════════════════
         // 先裁视口、再聚类（对齐旧实现 `MapDatabase.markersInViewAll`）
@@ -499,35 +478,28 @@ struct NXMapOverlay: View {
         // 后果：① 每次重绘白算约 2000 个用不到的点；
         //       ② 跨视口边界的格子会把**看不见的点**算进聚团数字
         //          （用户看到「+9」点开却只有 3 个 —— 数字骗人）。
-        // 故此处按视口裁剪后再聚类。判据用方形视野（与 `spanPx` 的语义一致）。
-        let halfSpan = spanPx / 2
-        let visiblePoints = filteredPoints.filter {
-            abs($0.mapX - centerX) <= halfSpan && abs($0.mapY - centerY) <= halfSpan
+        let visiblePoints = points.filter {
+            view.visibleRect.contains(CGPoint(x: $0.mapX, y: $0.mapY))
         }
         let clusters = NXMapClusterer.cluster(visiblePoints,
                                               spanPx: spanPx,
-                                              viewWidth: Double(w))
+                                              viewWidth: side)
 
         // 诊断（每进程前 4 次）：验收要的「点位数量证据」直接从这里取。
         // `clusterSum` 必须等于 `inViewport` —— 不等就说明聚类丢点了。
-        let clusterSum = clusters.reduce(0) { $0 + $1.count }
         let _ = Self.diagOnce(total: store.points.count,
-                              filtered: filteredPoints.count,
+                              filtered: points.count,
                               inViewport: visiblePoints.count,
                               clusters: clusters.count,
-                              clusterSum: clusterSum,
+                              clusterSum: clusters.reduce(0) { $0 + $1.count },
                               spanPx: spanPx,
-                              viewWidth: Double(w))
+                              viewWidth: side)
 
         return Canvas { ctx, _ in
             for c in clusters {
-                let x = originX + (c.centerX - left) * k
-                let y = originY + (c.centerY - top) * k
-                // 视口外不画（Canvas 不会自动裁，画了只是白费）
-                guard x >= -40, x <= w + 40, y >= -40, y <= h + 40 else { continue }
-
-                let color = store.groups.first { $0.id == c.representative.group }?.color
-                    ?? NXColor.accent
+                let pt = view.project(CGPoint(x: c.centerX, y: c.centerY))
+                let x = pt.x, y = pt.y
+                let color = colors[c.representative.group] ?? NXColor.accent
 
                 if c.isCluster {
                     // 聚团：实心圆 + 数量。半径随数量对数增长，避免大团糊成一片
@@ -555,21 +527,6 @@ struct NXMapOverlay: View {
                 }
             }
         }
-        .allowsHitTesting(false)
-    }
-
-    // ── 自车 ──
-
-    private func egoLayer(w: CGFloat, h: CGFloat) -> some View {
-        // 新 UI 未接实时定位，自车恒在视口中心（地图跟着车走的通行做法）。
-        // 接定位时只需把这里换成 locator 的归一化坐标，几何不用动。
-        ZStack {
-            Circle().fill(NXColor.accent.opacity(0.18)).frame(width: 26, height: 26)
-            Circle().fill(NXColor.accent).frame(width: 9, height: 9)
-                .overlay(Circle().stroke(NXColor.space0.opacity(0.50), lineWidth: 1.5)
-                    .frame(width: 9, height: 9))
-        }
-        .position(x: w / 2, y: h / 2)
         .allowsHitTesting(false)
     }
 
@@ -635,10 +592,13 @@ struct NXMapOverlay: View {
         let side = max(w, h)
         return DragGesture(minimumDistance: 1)
             .onChanged { value in
-                guard spanPx > 0 else { return }
+                guard spanPx > 0, side > 0 else { return }
                 let k = side / CGFloat(spanPx)
                 let start = dragStart ?? CGPoint(x: centerX, y: centerY)
-                if dragStart == nil { dragStart = start }
+                if dragStart == nil {
+                    dragStart = start
+                    waitingForFirstFix = false
+                }
                 // 手指右移 = 地图右移 = 视口中心左移
                 let nx = start.x - Double(value.translation.width / k)
                 let ny = start.y - Double(value.translation.height / k)
@@ -647,5 +607,24 @@ struct NXMapOverlay: View {
                 centerY = min(13056, max(0, ny))
             }
             .onEnded { _ in dragStart = nil }
+    }
+}
+
+/// Position updates need not re-filter or re-cluster the whole map.
+struct NXMapPositionLayer: View {
+    let viewport: NXMapViewport
+
+    var body: some View {
+        let player = NXMiniMapPlayer.shared
+        if let point = player.position, viewport.visibleRect.contains(point) {
+            let color = player.isStale ? NXColor.amber : NXColor.accent
+            ZStack {
+                Circle().fill(color.opacity(0.18)).frame(width: 26, height: 26)
+                Circle().fill(color).frame(width: 9, height: 9)
+                    .overlay(Circle().stroke(NXColor.space0.opacity(0.50), lineWidth: 1.5))
+            }
+            .position(viewport.project(point))
+            .allowsHitTesting(false)
+        }
     }
 }

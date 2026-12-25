@@ -987,12 +987,7 @@ private final class NXDriveTelemetry {
     /// 引擎尚未测量，通道不存在时 sample 为 nil —— 两者都显示 "— Hz"，
     /// 绝不写死数字、也不冒充 0Hz。
     private func refreshFrameFps() {
-        let text: String
-        if let sample = NXFrameProbe.sample(), sample.fpsMilli > 0 {
-            text = String(format: "%.0f Hz", Double(sample.fpsMilli) / 1000.0)
-        } else {
-            text = "— Hz"
-        }
+        let text = NXFrameProbe.sample()?.fpsText ?? "— Hz"
         // 只在真的变化时写：fpsMilli 由引擎 1Hz 心跳更新，避免无谓重绘。
         if frameFpsText != text { frameFpsText = text }
     }
@@ -1028,7 +1023,8 @@ private final class NXDriveTelemetry {
             isDriving: source.isDriving,
             mode: source.driveMode,
             speedText: speed,
-            speedLimitTenths: Int((source.speedLimitKmh * 10).rounded()),
+            speedLimitTenths: Int(exactly: (source.speedLimitKmh * 10).rounded())
+                ?? lastFingerprint?.speedLimitTenths ?? 600,
             roadCondition: source.roadCondition,
             fpsText: fps,
             takeover: source.takeoverActive,

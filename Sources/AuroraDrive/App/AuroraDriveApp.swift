@@ -144,6 +144,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 自动注入 Core 的开关与三态文案（设置页高级分区）。
             // 纯闭包赋值、无副作用，引擎进程里装了也不会被消费，故不做分支。
             NXAutoAttachHookInstaller.install()
+            // ESP 显示的运行时开关 + 真实通道状态 + ESP 日志（诊断面板）。
+            // 同款纯闭包注入：引擎进程里装了也不会被消费。
+            NXESPHookInstaller.install()
             // 注：DriveState 预热与两个驱动器（NXDriveTickDriver / NXLocateRuntime）的启动
             // 已移到 `NXHubLiveData.start()`（NXHubView.onAppear）经 NXPanelHooks 闭包触发。
             // 原因：在 applicationDidFinishLaunching 里预热会让 CoreML 同步加载落在
@@ -1004,7 +1007,7 @@ struct AuroraDriveLauncher {
                               "--flags-help", "--cache-selftest",
                               // 2026-11-26：ESP 通道 + 浮层几何自检（Anomaly 后端接入）。
                               // ⚠️ 同款陷阱：登记与分发必须同时存在（--wire-selftest 的教训）。
-                              "--esp-selftest",
+                              "--esp-selftest", "--anomaly-check",
                               // 2026-10-06：任务面板 OCR（task-1）+ 任务卡片出图（task-2）。
                               // ⚠️ 同款陷阱：漏登记 → 被 UI 单实例锁挡掉（直接 exit）。
                               "--quest-selftest", "--mc-quest",
@@ -1116,6 +1119,9 @@ struct AuroraDriveLauncher {
         if args.contains("--wire-selftest") {
             let failed = runWireSelfTest()
             exit(failed == 0 ? 0 : Int32(min(failed, 127)))
+        }
+        if args.contains("--anomaly-check") {
+            exit(runAnomalyChannelCheck() ? 0 : 1)
         }
         // ── ESP 通道自检（--esp-selftest，2026-11-26）──
         // 不开游戏、不注入 Anomaly 也能验：共享内存布局、写→读往返、
@@ -5489,8 +5495,13 @@ final class DriveState {
     func applyPositioningMode(_ mode: PositioningMode) {
         if mode != positioningMode {
             positioningMode = mode
+            netFailover.reset()
             visualFallbackActive = false   // 决策模式变化：兜底状态作废，按新模式走
             setVisualPipeline(mode == .visual)
+            if !isEngineHost {
+                if mode == .visual { endNetworkCapture() }
+                markNetworkLocateUnavailable("no_data")
+            }
         }
         if mode == .visual { ensureVisualLocator() }
     }
@@ -5584,9 +5595,7 @@ final class DriveState {
     ///   连续 75 tick（≈5s）。**"stale" 算健康**——游戏 15s 才一个包，
     ///   包间隙本就是 stale，当故障会天天误切（历史实测）。
     ///
-    /// 【为什么恢复判据直读抓包器】兜底期间 `runNetworkLocateStep` 被
-    ///   `if visualPipelineActive { return }` 短路，`networkLocateMode` 冻结在
-    ///   故障值，不能再拿它判恢复。
+    /// 兜底时网络采集继续，显示模式由视觉管线维护，故恢复判据直读采集器。
     ///
     /// 【进程归属】只在 UI 进程监测（引擎进程不跑 `runNetworkLocateStep`，
     ///   其 `networkLocateMode` 恒空；引擎的模式由 UI 经 config IPC 下发）。
@@ -5594,21 +5603,18 @@ final class DriveState {
         guard !isEngineHost, positioningMode == .network else { return }
         let framesAdvanced = frameSequenceCounter != lastTickFrameSeq
         lastTickFrameSeq = frameSequenceCounter
-        let poseLive = coordinateCapture.map {
-            $0.hasRecentTraffic(window: CoordinateCapture.trafficFreshWindow)
-                && $0.readWithTier().tier == .live
-        } ?? false
-        // 进程判据：本函数可能早于 `runNetworkLocateStep` 首个 tick 执行，
-        // 故这里也做一次幂等启动（已启动则直接返回），避免开局读不到结论。
         ensureGameProcessSnapshotRunning()
+        let sessionPID = gameProcessSnapshot.gamePID
+        let traffic = netFailover.isFallbackActive && captureGamePID == sessionPID
+            && coordinateCapture?.hasRecentTraffic() == true
         let action = netFailover.step(.init(
             isDriving: isDriving,
             framesAdvanced: framesAdvanced,
             // 无法判断（nil）按“不在跑”处理：宁可晚 2 秒再兜底，也不要误降级。
-            gameRunning: gameProcessSnapshot.gameRunningOrOffline,
+            gameRunning: (sessionPID ?? 0) > 0,
             networkHealthy: networkLocateMode == "network" || networkLocateMode == "stale",
-            captureHasTraffic: poseLive,
-            poseLive: poseLive))
+            captureHasTraffic: traffic,
+            poseLive: traffic && coordinateCapture?.readWithTier().tier == .live))
         switch action {
         case .engage:
             visualFallbackActive = true
@@ -5779,9 +5785,9 @@ final class DriveState {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.visualLocateInFlight = false
-                guard self.minimapROIRevision == revision else { return }
+                guard self.visualPipelineActive, self.minimapROIRevision == revision else { return }
                 var world: CGPoint?
-                if result.found {
+                if result.found, MapFixHistory<Pose>.inBounds(x: result.x, y: result.y) {
                     // locatorX/Y 是 UE5 厘米，networkLocateX/Y 是大地图像素。
                     let x = Self.mapPixelToWorldX(result.x, result.y)
                     let y = Self.mapPixelToWorldY(result.x, result.y)
@@ -5793,6 +5799,8 @@ final class DriveState {
                     self.locatorScore = result.score
                     self.locatorFound = true
                     if self.networkLocateMode != "visual" { self.networkLocateMode = "visual" }
+                    self.lastLocateFixTime = frame.observedAt
+                    self.refreshRegionCache()
                     world = CGPoint(x: x, y: y)
                 }
                 self.updateGuideLine(detection, world: world, at: frame.observedAt, roi: roi,
@@ -5993,6 +6001,7 @@ final class DriveState {
     @ObservationIgnored private var wasLocateStale: Bool = false
     @ObservationIgnored private var healerInitLock = os_unfair_lock_s()
     @ObservationIgnored private var coordinateCapture: CoordinateCapture?
+    @ObservationIgnored private var captureGamePID: pid_t?
     @ObservationIgnored private let locateCtx = LocateContext()
     @ObservationIgnored private let locateGate = LocateGate()
     private let mapPath: String = {
@@ -6049,7 +6058,7 @@ final class DriveState {
     ///   但 initialize 顺序不可控）。改在第一次真正需要判据时启动，只启一次。
     /// 【为什么不能每 tick 同步扫进程】原注释（:5951-5955）已实测：`NSWorkspace`
     ///   同步取静态信息会把 UI 进程烧到 50%+。故只在这里启一次 2 秒轮询，
-    ///   10Hz 侧只读缓存 Bool。
+    ///   10Hz 侧只读缓存 PID。
     private func ensureGameProcessSnapshotRunning() {
         guard !gameProcessSnapshot.isWatching else { return }
         // 先同步测一次，避免开局 2 秒内 `gameRunning` 为 nil 导致门禁放行。
@@ -6057,30 +6066,33 @@ final class DriveState {
         gameProcessSnapshot.start()
     }
 
-    /// 把定位状态如实置为「游戏未运行」并清空旧坐标（幂等、先比后写）。
-    ///
-    /// 【为什么要抽出来】两条前置门（进程判据 / 无 30031 流量）结论相同，
-    ///   复位动作必须完全一致；抄两份迟早漂移（本项目已多次踩"两处判据打架"）。
-    /// 【为什么要先比后写】本函数以 10Hz 被调用，状态不变时一次主线程投递都不该发生，
-    ///   否则等于每秒 10 次强制 SwiftUI 重算布局 + WindowServer 重合成。
-    /// 【为什么清坐标】游戏关掉后界面必须停止显示"上次"的位置，
-    ///   否则用户看到的就是一个假的、还在"跳"的定位。
-    private func markNetworkLocateGameNotRunning() {
-        guard networkLocateMode != "game_not_running" || locatorFound else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.networkLocateScore = 0
-            self.networkLocateMode = "game_not_running"
-            self.locatorFound = false
-            self.locatorScore = 0
-            self.networkLocateLastUpdate = .distantPast
-        }
+    private func endNetworkCapture() {
+        coordinateCapture?.close()
+        coordinateCapture = nil
+        captureGamePID = nil
+        locateCtx.networkReady = false
+        lastNetworkLocPos = nil
+        wasLocateStale = false
+    }
+
+    /// 失流时同步撤销定位资格，避免下一拍仍向通道和驾驶决策发布旧会话的 fix。
+    private func markNetworkLocateUnavailable(_ mode: String) {
+        guard networkLocateMode != mode || locatorFound else { return }
+        networkLocateScore = 0
+        networkLocateMode = mode
+        locatorFound = false
+        locatorScore = 0
+        networkLocateLastUpdate = .distantPast
+        lastLocateFixTime = 0
+        locatorAccelX = nil
+        locatorAccelY = nil
+        locatorAccelZ = nil
+        refreshRegionCache()
     }
 
     func runNetworkLocateStep() {
-        // 互斥：视觉管线运行时（云端决策 或 故障兜底）网络定位不发布结果
-        //（同一会话只允许一个定位生产者；抓包器保持运行供恢复检测用）。
-        if visualPipelineActive { return }
+        // 云端只用视觉。临时视觉兜底仍需维护网络采集器，否则永远检测不到恢复。
+        guard positioningMode == .network else { return }
 
         // ── 前置门①：游戏进程没在跑 → 不进抓包分支（2026-12-06 修复）──
         // 【为什么必须查进程】抓包器是**我们自己**启动的：只要 App 在跑、BPF 能开，
@@ -6089,10 +6101,22 @@ final class DriveState {
         //   于是 10 秒后视觉兜底把「游戏没开」误判成「网络炸了」自动降级。
         //   进程在不在跑是直接证据，先问它，再决定要不要花代价抓包。
         // 【开销】只读 2 秒轮询的缓存（见 GameProcessSnapshot），10Hz 读到的是
-        //   Bool，不是每次扫进程表 —— 不重演「NSWorkspace 把 UI 烧到 50%」的老问题。
+        //   PID，不是每次扫进程表。
         ensureGameProcessSnapshotRunning()
-        if gameProcessSnapshot.gameRunning == false {
-            markNetworkLocateGameNotRunning()
+        guard let pid = gameProcessSnapshot.gamePID else { return }
+        // 快速重启可跨过两秒轮询的离线窗口。旧端口、解码状态和退避都属于旧 PID。
+        if coordinateCapture != nil && captureGamePID != pid {
+            endNetworkCapture()
+            netFailover.reset()
+            if visualFallbackActive {
+                visualFallbackActive = false
+                setVisualPipeline(false)
+                pushConfig(reason: "positioning-session-change")
+            }
+            markNetworkLocateUnavailable(pid == 0 ? "game_not_running" : "no_data")
+        }
+        if pid == 0 {
+            markNetworkLocateUnavailable("game_not_running")
             return
         }
 
@@ -6105,6 +6129,12 @@ final class DriveState {
             defer { os_unfair_lock_unlock(&healerInitLock) }
             if coordinateCapture == nil {
                 let cc = CoordinateCapture()
+                // 端口学习的直证判据（1.6.1 游戏不发 30031 心跳后的替代依据，
+                // 详见 CoordinateCapture.gameRunningProvider 注释）。抓包线程经
+                // 闭包读 GameProcessSnapshot 的缓存 —— 内部 NSLock，线程安全；
+                // 捕获快照对象本身而非 self，闭包不长期持有 DriveState。
+                let gameSnapshot = gameProcessSnapshot
+                cc.gameRunningProvider = { gameSnapshot.gamePID == pid }
                 let ok = cc.start()
                 pcapLog("[NETWORK-LOCATE] cc.start()返回=\(ok)")
                 if ok {
@@ -6113,16 +6143,13 @@ final class DriveState {
                 } else {
                     pcapLog("[NETWORK-LOCATE] ❌ pcap启动失败!")
                 }
+                captureGamePID = pid
                 coordinateCapture = cc
             }
         }
+        guard !visualFallbackActive else { return }
         guard let cc = coordinateCapture, locateCtx.networkReady else {
-            if networkLocateMode != "not_ready" {
-                DispatchQueue.main.async { [weak self] in
-                    self?.networkLocateScore = 0
-                    self?.networkLocateMode = "not_ready"
-                }
-            }
+            markNetworkLocateUnavailable("not_ready")
             return
         }
 
@@ -6134,21 +6161,12 @@ final class DriveState {
         //
         // ⚠️ 2026-12-10 修复：走到这里说明上面的进程门已确认游戏**在跑**
         //   （`gameProcessSnapshot.gameRunning != false`）。此时无流量只表示
-        //   「抓包没起来 / 包还没来」，绝不能复用 `markNetworkLocateGameNotRunning()`
+        //   「抓包没起来 / 包还没来」，不能标记游戏离线
         //   —— 那会把 mode 写成 "game_not_running"（LOC_MODE_GAME_OFFLINE=5），
         //   读端据此显示"游戏未运行 · 无定位数据源"，与进程事实矛盾。
         //   改用 "no_data"（LOC_MODE_NO_DATA=6）：已抓包、等待定位数据。
         if !cc.hasRecentTraffic(window: CoordinateCapture.trafficFreshWindow) {
-            // ⚠️ 只在状态真的变化时才投递主线程。
-            //    这个函数以 10Hz 运行，若无脑每帧 async 到主线程，就等于
-            //    每秒 10 次强制 SwiftUI 重算布局 + WindowServer 重合成，
-            //    而状态恒定时——纯属白烧 CPU。先比后写，状态不变则不投递。
-            if networkLocateMode != "no_data" {
-                DispatchQueue.main.async { [weak self] in
-                    self?.networkLocateScore = 0
-                    self?.networkLocateMode = "no_data"
-                }
-            }
+            markNetworkLocateUnavailable("no_data")
             return
         }
 
@@ -6209,13 +6227,7 @@ final class DriveState {
             poseOpt = nil
             poseTierName = "lost"
         }
-        // 决策侧新鲜度：只有 live 才允许驱动驾驶（recent/stale/lost 一律不采信）。
-        // 实现方式见 `locatorScoreForTier`：把档位映射成低于 0.4 门槛的分数，
-        // 由既有的 `readPose()` 门槛统一拦截 —— 不在多处散落判断，避免遗漏。
-        let poseUsableForControl = (tierRead.tier == .live && tierRead.pose != nil)
-        _ = poseUsableForControl   // 语义已由 locatorScore 承载（见上）
-
-        if let pose = poseOpt {
+        if let pose = poseOpt, let sampleTime = tierRead.sampleTime {
             let (px, py, hdg) = worldToMapPixel(pose)
             // ══════════════════════════════════════════════════════════════════════
             // ⚠️ 2026-09-30 修复：`locatorX/Y` 存**世界坐标**，不存地图像素
@@ -6287,16 +6299,10 @@ final class DriveState {
             //    加速度是瞬时量，18 秒前的值照常显示会误导（当时是为了
             //    「OCR 不新鲜也显示」的妥协）。C2S 移动包 ~8Hz（0.125s/样本），
             //    0.5s 窗口内永远新鲜；解码断流（游戏退出）0.5s 后如实变 "—"。
-            let acc = cc.readAcceleration(maxAge: 0.5)
+            let acc = poseIsStale ? nil : cc.readAcceleration(maxAge: 0.5)
             let ax = acc.map { $0.0 / 100.0 }
             let ay = acc.map { $0.1 / 100.0 }
             let az = acc.map { $0.2 / 100.0 }
-            if let last = lastNetworkLocPos {
-                let dx = px - last.x, dy = py - last.y
-                if dx * dx + dy * dy > 16 {
-                    // 用移动方向计算朝向
-                }
-            }
             lastNetworkLocPos = (x: px, y: py)
             // 陈旧只报一次（进入陈旧态时），避免 10Hz 刷屏
             if poseIsStale && !wasLocateStale {
@@ -6304,101 +6310,48 @@ final class DriveState {
                             poseAgeSeconds, CoordinateCapture.poseFreshWindow))
             }
             wasLocateStale = poseIsStale
-            DispatchQueue.main.async { [weak self] in
-                self?.networkLocateX = px
-                self?.networkLocateY = py
-                // 陈旧时置信度减半：位置照常显示（不闪断），但决策/UI 可据此降权。
-                self?.networkLocateScore = poseIsStale ? 0.5 : 1.0
-                // 新增 "stale" 态：与 "network" 区分，UI 可显示「定位陈旧」而非空白
-                self?.networkLocateMode = poseIsStale ? "stale" : "network"
-                self?.networkLocateHeading = hdg
-                // ⚠️ 2026-09-30 修复：写**世界坐标**（不是 px/py 地图像素）。
-                //    理由与量化偏差见本段开头 :2749 处的长注释：
-                //    locatorX/Y 的 5 个读取端全部按「世界坐标」解释，
-                //    原先写像素坐标导致它们多做一次 worldToMapPixel 变换，
-                //    产生 864 米（视口的 540%）偏差。
-                self?.locatorX = worldX
-                self?.locatorY = worldY
-                // 先比后写：定位成功且已标记时跳过写入（省观察者通知，
-                // locatorFound 有 24 处 UI 读取）。
-                if self?.locatorFound == false { self?.locatorFound = true }
-                // ★ G（第 4 批）：按 tier 给分 —— 旧写法是 `poseIsStale ? 0.5 : 1.0`，
-                //   而决策门槛是 0.4，于是**陈旧定位（0.5）照样能通过门槛去开车**。
-                //   分级后：只有 live 给可驾驶分数，其余档位一律低于门槛（不可驾驶）。
-                //   UI 不受影响（不读这个分做显示判定，照常显示"陈旧"样式）。
-                self?.locatorScore = self?.locatorScoreForTier(poseTierName) ?? 0
-                self?.locatorHeading = hdg
-                self?.locatorAccelX = ax
-                self?.locatorAccelY = ay
-                self?.locatorAccelZ = az
-                // ⚠️ 2026-09-30：在这里刷新区域名缓存（每 15 秒一次真实定位更新）。
-                //    原先 regionLabel 是计算属性、在 UI body 里每次求值都遍历
-                //    5677 个标记点找最近区域 —— 那是主线程上的纯浪费。
-                //    详见 regionLabel / refreshRegionCache 上方的长注释。
-                self?.refreshRegionCache()
+            // Already on MainActor. Publishing on the next turn could resurrect a cleared fix.
+            guard coordinateCapture === cc, gameProcessSnapshot.gamePID == pid, !visualPipelineActive else { return }
+            let observed = Date(timeIntervalSince1970: sampleTime)
+            let newSample = observed != networkLocateLastUpdate || networkLocateMode == "visual"
+            if newSample {
+                networkLocateLastUpdate = observed
+                lastLocateFixTime = max(0, ProcessInfo.processInfo.systemUptime - (tierRead.ageSeconds ?? 0))
             }
+            let mode = poseIsStale ? "stale" : "network"
+            if newSample || !locatorFound || networkLocateMode != mode {
+                networkLocateX = px
+                networkLocateY = py
+                networkLocateScore = poseIsStale ? 0.5 : 1.0
+                networkLocateMode = mode
+                networkLocateHeading = hdg
+                networkLocatePitch = pose.3
+                locatorX = worldX
+                locatorY = worldY
+                locatorFound = true
+                locatorHeading = hdg
+            }
+            // A tier change can occur without a new sample. Acceleration expires independently.
+            let score = locatorScoreForTier(poseTierName)
+            if locatorScore != score { locatorScore = score }
+            locatorAccelX = ax
+            locatorAccelY = ay
+            locatorAccelZ = az
+            if newSample || regionCache == "未知区域" { refreshRegionCache() }
         } else {
             // 网络定位无数据（同样先比后写，避免 10Hz 无效重绘）
             if networkLocateMode != "no_data" {
-                // ══════════════════════════════════════════════════════════
-                // 2026-09-30 新增：定位丢失诊断（区分两种「没定位」）
-                // ══════════════════════════════════════════════════════════
-                // `cc.read()` 返回 nil 有两种截然不同的原因，此前无法区分：
-                //   ① 根本没抓到包      → 抓包/网卡/游戏没通信的问题
-                //   ② 抓到了但已过期    → poseFreshWindow(=12s) 太短的问题
-                //
-                // 为什么这个区分至关重要：实测 `move_burst.pcap` 的 537 个包
-                // 跨 1097 秒，其中 **96% 的时间没有包**，最大间隔 **14.96 秒**
-                // —— 已经超过 12 秒的新鲜窗口。若「无数据」主要由过期造成，
-                // 那修法是把窗口调大或改用"最后一次有效值+超时"，而不是查抓包。
-                //
-                // `packetsSeen` 是累计计数：它大于 0 就说明抓包链路是通的。
-                //
-                // ⚠️ 2026-09-30 二次加强：接上 `cc.diagnostics()` 直接读内部状态。
-                // 首轮埋点上线后立刻暴露了一个**矛盾**（实机连续观察）：
-                //     [STATS] 每 15 秒稳定报「样本=1」  → decode 明明一直在成功
-                //     [LOCATE] 却持续报「定位中断」      → read() 一直返回 nil
-                // 仅凭「累计包 / 有流量」两个外部指标无法解释这个矛盾，所以必须
-                // 直接读出 `sample` 是否存在、以及距 `lastSampleWall` 过了多久。
-                // `ageSeconds` 是决定性字段：
-                //     age == nil        → 从来没有过样本（解码/协议问题）
-                //     age > 窗口        → 有样本但过期（窗口值 / 发包间隔问题）
-                //     age <= 窗口 却 nil → 逻辑 bug（应当另行排查）
-                let seen = cc.totalPackets
-                let hasTraffic = cc.hasRecentTraffic(window: CoordinateCapture.trafficFreshWindow)
-                let diag = cc.diagnostics()
-                let ageStr = diag.ageSeconds.map { String(format: "%.1f", $0) } ?? "从未有过"
-                let win = Int(CoordinateCapture.poseFreshWindow)
-                // ⚠️ 2026-09-30 性能修复之二：日志降频（原为每 100ms 一行）。
-                //   本函数由 10Hz 定时器驱动，原实现无条件 dlog —— 即**每秒 10 行**。
-                //   而 dlog 内部走的是 `FileHandle(forWritingTo:)` + write + print，
-                //   等于每秒 10 次文件打开/写入/关闭。游戏没开时这条分支**恒真**
-                //   （抓不到包 → 走 else → 打印），于是空闲时也持续产生磁盘 I/O。
-                //   改为 2 秒最多一行：诊断所需信息（累计包/有流量/样本年龄）本就是
-                //   慢变量，2 秒粒度完全够定位问题，且打印内容**逐字不变**。
+                // A recently received point need not be an accepted fix.
                 if Date().timeIntervalSince(lastLocateDiagLog) >= 2.0 {
                     lastLocateDiagLog = Date()
-                    dlog("[LOCATE] 定位中断 —— 累计包=\(seen) 有流量=\(hasTraffic) "
-                         + "有样本=\(diag.hasSample) 样本年龄=\(ageStr)s 窗口=\(win)s "
-                         + (seen == 0 ? "← 抓包链路没通（查网卡/权限）"
-                                      : (!diag.hasSample ? "← 抓包正常但从未解出样本（查解码/协议）"
-                                         : ((diag.ageSeconds ?? 0) > CoordinateCapture.poseFreshWindow
-                                            ? "← 有样本但已过期（窗口偏小或发包间隔变长）"
-                                            : "← 有样本且未过期却读不到（逻辑 bug）"))))
+                    let diag = cc.diagnostics()
+                    let rawAge = diag.ageSeconds.map { String(format: "%.1fs", $0) } ?? "无"
+                    let fixAge = tierRead.ageSeconds.map { String(format: "%.1fs", $0) } ?? "无"
+                    dlog("[LOCATE] 定位中断 累计包=\(cc.totalPackets) 有样本=\(diag.hasSample) "
+                         + "样本年龄=\(rawAge) 确认位置年龄=\(fixAge) "
+                         + "失效窗口=\(Int(CoordinateCapture.poseStaleWindow))s")
                 }
-                // ⚠️ 2026-09-30 性能修复之三：本处派发补「先比后写」守卫。
-                //   同一函数上方 `game_not_running` 分支早已有此守卫（并附注释说明
-                //   「每秒 10 次强制 SwiftUI 重算布局 + WindowServer 重合成，纯属
-                //   白烧 CPU」），但**这条 `no_data` 分支漏了** —— 于是游戏没开时
-                //   走的正是这条无守卫路径，每 100ms 无条件投递主线程一次。
-                //   条件 `networkLocateMode != "no_data"` 与上方同构：模式未变则
-                //   一次主线程投递都不发生；变了才写。语义等价（score 恒为 0）。
-                if networkLocateMode != "no_data" {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.networkLocateScore = 0
-                        self?.networkLocateMode = "no_data"
-                    }
-                }
+                markNetworkLocateUnavailable("no_data")
             }
         }
     }
@@ -6461,81 +6414,7 @@ final class DriveState {
         // 修法：与 `CoordinateCapture.pcapLog` 同一套回退链 —— 主路径不可写就
         // 自动落到用户可写的 `~/Library/Logs/`，最后兜底到 stderr（绝不静默）。
         // **保留 /tmp 为首选**，因此对能正常写的环境行为完全不变。
-        Self.writeLogLine(line, to: Self.dlogCandidates)
-    }
-
-    /// dlog 的可写候选路径（按优先级）。首个可写者胜出并被记住。
-    ///
-    /// `/tmp` 放首位是为了**对既有环境零行为变化**：能写就还写那儿。
-    /// 后两个是权限异常时的逃生通道（属主 root / 沙盒限制等）。
-    private static let dlogCandidates: [String] = [
-        "/tmp/aurora_debug.log",
-        NSHomeDirectory() + "/Library/Logs/aurora_debug.log",
-        "/tmp/aurora_debug_ui.log",
-    ]
-
-    /// 已解析出的可写路径（热路径缓存，避免每次调用重新探测）。
-    private static var dlogResolvedPath: String?
-    private static let dlogPathLock = NSLock()
-
-    /// 把一行日志写进首个可写候选；全失败则落 stderr（绝不静默丢弃）。
-    ///
-    /// 与 `pcapLog` 的差异：这里加了 `dlogPathLock` —— `dlog` 会被多个线程
-    /// （读包线程 / 推理回调 / 主线程 tick）并发调用，缓存变量的读写需加锁。
-    private static func writeLogLine(_ line: String, to candidates: [String]) {
-        guard let data = (line + "\n").data(using: .utf8) else { return }
-
-        dlogPathLock.lock()
-        let cached = dlogResolvedPath
-        dlogPathLock.unlock()
-
-        // 快路径：已解析过路径，直接用
-        if let path = cached {
-            if appendData(data, to: path) { return }
-            // 路径失效（文件被删/权限变化）→ 清缓存重新探测
-            dlogPathLock.lock(); dlogResolvedPath = nil; dlogPathLock.unlock()
-        }
-
-        for path in candidates {
-            guard appendData(data, to: path) else { continue }
-            dlogPathLock.lock(); dlogResolvedPath = path; dlogPathLock.unlock()
-            return
-        }
-        // 全部候选都不可写：不静默，落 stderr
-        FileHandle.standardError.write(data)
-    }
-
-    /// 向指定路径追加数据。失败返回 false（不抛、不吞——由调用方决定下一步）。
-    ///
-    /// 保留原实现的日志封顶：`dlog` 每秒追加，7×24 运行会无限增长，超过 10MB
-    /// 就整文件重写（只留最近一行起点），封顶磁盘占用。
-    ///
-    /// ════════════════════════════════════════════════════════════════
-    /// ★ 2026-09-30 性能优化（第 4 批 E3）：常驻句柄 + 缓冲批量刷
-    /// ════════════════════════════════════════════════════════════════
-    /// 【优化前实测代价】每次 `dlog` 走 **6 次 syscall**：
-    ///     fileExists(stat) → attributesOfItem(stat) → open → seek → write → close
-    ///   而 `dlog` 被 **三个线程并发**调用（主线程 30Hz tick / 推理回调 / 读包线程 10Hz+），
-    ///   ⟹ 每秒数百次 syscall + 反复 open/close，全部落在**主线程 tick 路径**上。
-    ///
-    /// 【优化后】交给 `LogSink` 统一处理：
-    ///     · 路径解析一次 + FileHandle 常驻（不再每次 open/close）
-    ///     · 内存缓冲累积，满 8KB 或每 200ms 落盘一次
-    ///     · 独立串行队列刷盘，调用线程**只做一次 append 到数组**
-    ///     ⟹ 稳态热路径 **0 次 syscall**（只有刷盘线程偶尔 write）
-    ///
-    /// 【绝不让步的承诺】"绝不静默丢弃日志"必须保持：
-    ///     · 崩溃/退出前 flush：`atexit` + 常见致命信号 handler
-    ///     · 路径失效 → 仍走原有回退链（/tmp → ~/Library/Logs → stderr）
-    ///     · 全部候选不可写 → 落 stderr（与优化前一致）
-    ///     · **行内容逐字不变**（用户靠日志诊断，格式一改就白搭）
-    ///     · `AURORA_LOG_SYNC=1` 一键恢复"逐行同步写"的旧行为
-    @discardableResult
-    private static func appendData(_ data: Data, to path: String) -> Bool {
-        // LogSink 已接管；返回 true 表示"已受理"（真落盘由 sink 保证：
-        // 缓冲满/超时/退出前 flush；全候选不可写时它会落 stderr，绝不静默）。
-        LogSink.shared.append(data, to: path)
-        return true
+        LogSink.shared.append(Data((line + "\n").utf8), to: LogSink.primaryPath)
     }
 
     /// 行驶录制开关（didSet 触发 RecordEngine 启停 + 画面流/键盘监听接管）
@@ -7364,7 +7243,7 @@ final class DriveState {
     ///   · 是否创建由 `AuroraFlags.espOverlay` 决定（**默认关**，见开关注释）
     ///   · 数据来自 `/aurora_esp_v1` 共享内存（写端是注入游戏进程的 Anomaly Runtime）
     ///   · 没有数据时它什么都不画，也不占用任何后台线程（读在主循环 tick 里）
-    let espOverlay = ESPOverlayWindow()
+    let espOverlay = ESPOverlayWindow.shared
 
     /// ESP 通道最近一帧的碰撞观测（供在线 RL 的 reward 使用）。
     ///
@@ -7890,10 +7769,20 @@ final class DriveState {
         //      这里的 `--engine` 判定是第二道保险 —— 与 HUD 的写法保持一致，
         //      让「代码里看起来会建窗，引擎进程实际不会」变得一目了然。
         //
-        // ⚠️ 绝不默认开：ESP 浮层是**整屏尺寸**窗口，必须用户显式
-        //    `AURORA_ESP_OVERLAY=1`（见 AuroraFlags.espOverlay 的红线注释）。
+        // 2026-12-19 起默认走**嵌入模式**（`AURORA_ESP_IN_HUD=1`，默认开）：
+        // ESP 画布挂在帧率 HUD 的同一个 NSWindow 上，不新建整屏窗口；无数据时
+        // 窗口仍是左上角 168×46，有帧时才展开。旧的独立整屏浮层仍保留，
+        // 只有显式 `AURORA_ESP_IN_HUD=0` + `AURORA_ESP_OVERLAY=1` 才回退到它
+        // （那条路径才适用 espOverlay 的「绝不默认开」红线）。
         if !CommandLine.arguments.contains("--engine") {
-            _ = espOverlay.install()
+            // 用户要求：ESP 框画在帧率 HUD 同一层，不再另开全屏透明窗。
+            // 默认走嵌入模式（AURORA_ESP_IN_HUD=1）；只有显式关闭嵌入且打开
+            // AURORA_ESP_OVERLAY=1 时才回退到原来的独立全屏浮层。
+            if AuroraFlags.espInHUD {
+                _ = espOverlay.installEmbedded(in: gameHUD)
+            } else {
+                _ = espOverlay.install()
+            }
         }
         // 接线截屏引擎回调
         // onFrame: 每帧调用，更新 currentScreenImage（主线程，SwiftUI 自动刷新）
@@ -9082,7 +8971,9 @@ final class DriveState {
     /// 全在 `ESPOverlayWindow` / `EspChannelReader` 内部。这里刻意保持薄 ——
     /// DriveState 已经有上万行，任何多余逻辑都会让「碰撞口径」出现第二份副本。
     private func refreshESPOverlay() {
-        guard AuroraFlags.espOverlay else { return }
+        // 嵌入式模式（默认）由 AURORA_ESP_IN_HUD 控制；旧独立全屏浮层仍由
+        // AURORA_ESP_OVERLAY 控制。两者都不满足时整条 ESP 刷新零开销。
+        guard AuroraFlags.espInHUD || AuroraFlags.espOverlay else { return }
         espOverlay.refresh(now: ProcessInfo.processInfo.systemUptime)
         // 先比后写：Bool? 变化才赋值，避免每帧标记 @Observable 失效
         // （虽已 @ObservationIgnored，但保持项目一致的「先比后写」习惯）
@@ -9099,8 +8990,7 @@ final class DriveState {
     @ObservationIgnored private var locateIpcFD: Int32 = -1
     /// 创建失败后的重试节流（tick 计数）：避免 15Hz 刷日志。
     @ObservationIgnored private var locateIPCRetryTick = 0
-    /// 上一次「定位变化」的坐标，用于推断 fix 的产生时刻。
-    @ObservationIgnored private var lastLocateFixXY: (Double, Double) = (-1, -1)
+    /// Last accepted observation in the same uptime clock as the channel heartbeat.
     @ObservationIgnored private var lastLocateFixTime: Double = 0
 
     /// 把当前定位快照写进 `/aurora_locate_v1`（tick 调用，15Hz，**无条件写心跳**）。
@@ -9133,13 +9023,8 @@ final class DriveState {
             dlog("[LOCATE-IPC] 定位通道已创建 fd=\(fd)")
         }
 
-        // 定位有「新值」时更新 fix 产生时刻（无独立上游时间戳，按坐标变化推断）。
         let x = networkLocateX
         let y = networkLocateY
-        if x != lastLocateFixXY.0 || y != lastLocateFixXY.1 {
-            lastLocateFixXY = (x, y)
-            lastLocateFixTime = now
-        }
 
         var rec = aurora_locate_record()
         rec.x = x
@@ -9148,10 +9033,9 @@ final class DriveState {
         rec.heading = networkLocateHeading
         rec.pitch = networkLocatePitch
         rec.mode = Self.locateModeCode(networkLocateMode)
-        rec.fix_time = lastLocateFixTime
-
         var fixFlags: UInt32 = 0
-        let hasFix = locatorFound || (x.isFinite && x > 0 && y.isFinite && y > 0)
+        let hasFix = (1...3).contains(rec.mode) && locatorFound && MapFixHistory<Pose>.inBounds(x: x, y: y)
+        rec.fix_time = hasFix ? lastLocateFixTime : 0
         if hasFix { fixFlags |= 0x1 }                       // LOC_FIX_HAS_FIX
         if networkLocateMode == "stale" { fixFlags |= 0x2 } // LOC_FIX_COORD_STALE
         rec.fix_flags = fixFlags
@@ -12782,159 +12666,118 @@ struct UpscaleFrameHostView: NSViewRepresentable {
 //    每秒数百次 syscall 全压在主线程路径上 —— 这是"卡顿感"的隐藏来源之一。
 //
 //  【做什么】
-//    · 路径解析一次，FileHandle **常驻**（不再每次 open/close）
-//    · 调用线程只把数据 append 进内存缓冲（O(1)，无锁快路径）
+//    · 调用线程只把数据 append 进内存缓冲
 //    · 独立串行队列按 (8KB 满 | 200ms 到) 落盘
-//    · 退出与致命信号前 flush，确保不丢
+//    · 正常退出时同步清空待写队列
 //
 //  【保守性设计（为什么不直接删掉旧路径）】
-//    · 任何异常（缓冲分配失败/句柄失效）→ 立刻回退到同步写
+//    · 缓冲满时等待落盘，文件不可写时依次尝试备用路径和 stderr
 //    · `AURORA_LOG_SYNC=1` → 全程走同步写（与优化前逐字一致）
 //    · 日志格式、10MB 封顶、可写回退链**全部保持不变**
 // ════════════════════════════════════════════════════════════════════════
 
 final class LogSink: @unchecked Sendable {
-    static let shared = LogSink()
-
-    /// 是否强制同步写（回退开关）
-    private let forceSync: Bool =
-        ProcessInfo.processInfo.environment["AURORA_LOG_SYNC"] == "1"
+    static let primaryPath = "/tmp/aurora_debug.log"
+    static let shared: LogSink = {
+        let sink = LogSink(forceSync: ProcessInfo.processInfo.environment["AURORA_LOG_SYNC"] == "1",
+                           fallbackPaths: [NSHomeDirectory() + "/Library/Logs/aurora_debug.log",
+                                           "/tmp/aurora_debug_ui.log"])
+        atexit { LogSink.shared.flushNow() }
+        return sink
+    }()
+    private let forceSync: Bool
+    private let fallbackPaths: [String]
 
     /// 落盘阈值
     private let flushBytes = 8 * 1024
     private let flushInterval: TimeInterval = 0.2
-    /// 单条上限：超长行截断，避免缓冲被一行撑爆
+    /// Backpressure limit. Never discard an earlier batch to make room.
     private let maxPendingBytes = 512 * 1024
 
     private let lock = NSLock()
-    private var pending: [Data] = []
+    private var pending: [(path: String, data: Data)] = []
     private var pendingBytes = 0
-    private var resolvedPath: String?
-    private var handle: FileHandle?
-    private var flushScheduled = false
+    private var delayedFlush = false
+    private var immediateFlush = false
 
     private let queue = DispatchQueue(label: "com.aurora.logsink",
                                       qos: .utility)
+    // Only touched by queue, including forced synchronous writes.
+    private var resolved: (requested: String, actual: String)?
 
-    private init() {
-        // 退出/致命信号前 flush（保住"绝不静默丢弃"的承诺）
-        atexit { LogSink.shared.flushNow() }
-        for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTERM, SIGINT] {
-            // 注意：不为信号装 handler —— 那会干扰现有调试/崩溃报告链路，
-            // 且信号上下文里做 I/O 不安全。改由 atexit 覆盖正常退出路径，
-            // 并在缓冲满/超时主动刷（最多丢 8KB 或 200ms 的数据）。
-            _ = sig
-        }
+    init(forceSync: Bool, fallbackPaths: [String] = []) {
+        self.forceSync = forceSync
+        self.fallbackPaths = fallbackPaths
     }
 
     /// 调用线程入口：只做内存 append（快路径）
     func append(_ data: Data, to path: String) {
+        guard !data.isEmpty else { return }
         // 只读旁路：给 NextUI 的决策日志窗口提供内存里的最近日志（见 NextUIBridge.swift）。
         // 放在最前面是因为它必须覆盖所有写出路径 —— 包括下面的 forceSync 提前返回分支。
         // 自身加锁、容量有上限、失败静默忽略（日志旁路绝不能影响落盘）。
         NXLogTap.shared.ingest(data)
-        if forceSync {
-            _ = LogSink.syncWrite(data, to: path, resolved: &resolvedPath)
+        if forceSync || data.count > maxPendingBytes {
+            queue.sync {
+                if !forceSync { drain() }
+                write(data, to: path)
+            }
             return
         }
 
         lock.lock()
-        let shouldFlush: Bool
-        if pendingBytes + data.count > maxPendingBytes {
-            // 缓冲过大：丢弃最旧的（避免内存无限涨），但记录一条提示
-            pending.removeAll(keepingCapacity: true)
-            pendingBytes = 0
-            pending.append(Data("[LogSink] 缓冲超限，丢弃较早日志\n".utf8))
-            pendingBytes = pending[0].count
+        while pendingBytes + data.count > maxPendingBytes {
+            lock.unlock()
+            flushNow()
+            lock.lock()
         }
-        pending.append(data)
+        if pending.last?.path == path {
+            pending[pending.count - 1].data.append(data)
+        } else {
+            pending.append((path, data))
+        }
         pendingBytes += data.count
 
         if pendingBytes >= flushBytes {
-            shouldFlush = true
-        } else if !flushScheduled {
-            flushScheduled = true
-            shouldFlush = false
-            queue.asyncAfter(deadline: .now() + flushInterval) { [weak self] in
-                self?.flushNow()
+            if !immediateFlush {
+                immediateFlush = true
+                queue.async { self.drain(immediate: true) }
             }
-        } else {
-            shouldFlush = false
+        } else if !delayedFlush {
+            delayedFlush = true
+            queue.asyncAfter(deadline: .now() + flushInterval) { self.drain(delayed: true) }
         }
         lock.unlock()
-
-        if shouldFlush { flushNow() }
     }
 
     /// 把缓冲落盘（可在任意线程调用；内部串行化）
     func flushNow() {
-        guard !forceSync else { return }
-
-        lock.lock()
-        let batch = pending
-        pending.removeAll(keepingCapacity: true)
-        pendingBytes = 0
-        flushScheduled = false
-        lock.unlock()
-
-        guard !batch.isEmpty else { return }
-        let merged = batch.reduce(into: Data()) { $0.append($1) }
-        var rp = resolvedPath
-        let ok = LogSink.syncWrite(merged, to: Self.primaryPath, resolved: &rp)
-        lock.lock(); resolvedPath = rp; lock.unlock()
-        if !ok {
-            // 全候选都不可写 → 不静默，落 stderr（与优化前一致）
-            FileHandle.standardError.write(merged)
-        }
+        queue.sync { drain() }
     }
 
-    /// 首选路径（与优化前一致；回退链由 syncWrite 内部处理）
-    private static let primaryPath = "/tmp/aurora_debug.log"
+    private func drain(immediate: Bool = false, delayed: Bool = false) {
+        lock.lock()
+        if delayed { delayedFlush = false }
+        if immediate { immediateFlush = false }
+        let batch = pending
+        pending = []
+        pendingBytes = 0
+        lock.unlock()
+        for entry in batch { write(entry.data, to: entry.path) }
+    }
 
-    /// 可写候选（与优化前**完全相同**的回退链）
-    static let candidates: [String] = [
-        "/tmp/aurora_debug.log",
-        NSHomeDirectory() + "/Library/Logs/aurora_debug.log",
-        "/tmp/aurora_debug_ui.log",
-    ]
-
-    /// 同步写一行（保底路径 + flush 实现共用）。
-    ///
-    /// 与优化前的 appendData 行为**逐字一致**：同样的回退链、同样的 10MB 封顶。
-    /// `resolved` 缓存已解析的路径，避免每次都从第一个候选试起。
-    @discardableResult
-    static func syncWrite(_ data: Data, to path: String,
-                          resolved: inout String?) -> Bool {
-        // 快路径：已解析过且仍可写
-        if let rp = resolved, writeOnce(data, to: rp) { return true }
-        // 解析/回退链
-        for cand in candidates {
-            if writeOnce(data, to: cand) {
-                resolved = cand
-                return true
+    private func write(_ data: Data, to path: String) {
+        let limit: Int64 = 10 * 1024 * 1024
+        if let resolved, resolved.requested == path,
+           LogFile.append(data, to: resolved.actual, truncateAbove: limit) { return }
+        for candidate in [path] + fallbackPaths {
+            if LogFile.append(data, to: candidate, truncateAbove: limit) {
+                resolved = (path, candidate)
+                return
             }
         }
         resolved = nil
-        return false
-    }
-
-    /// 单次写入（保留原有 10MB 封顶语义）
-    private static func writeOnce(_ data: Data, to path: String) -> Bool {
-        let url = URL(fileURLWithPath: path)
-        if !FileManager.default.fileExists(atPath: path) {
-            FileManager.default.createFile(atPath: path, contents: nil)
-        }
-        // 超限则整文件重写（沿用原 P1 修复的 10MB 上限）
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-           let size = attrs[.size] as? Int,
-           size > 10 * 1024 * 1024 {
-            return (try? data.write(to: url, options: .atomic)) != nil
-        }
-        guard let h = try? FileHandle(forWritingTo: url) else { return false }
-        defer { try? h.close() }
-        h.seekToEndOfFile()
-        h.write(data)
-        return true
+        try? FileHandle.standardError.write(contentsOf: data)
     }
 }
 

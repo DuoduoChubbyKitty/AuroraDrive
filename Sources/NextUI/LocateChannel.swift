@@ -153,39 +153,38 @@ public enum NXLocateReader {
         }
 
         // ⑦⑧ seq 奇偶 + 前后一致：读到撕裂帧就复读，最多 3 次
-        var seqBefore: UInt64 = 0
-        var decoded: NXLocateSnapshot?
-        var stable = false
         for _ in 0..<3 {
-            seqBefore = nxU64(p, NXLocateChannelLayout.offSeq)
+            let seqBefore = nxU64(p, NXLocateChannelLayout.offSeq)
             if seqBefore & 1 == 1 { continue }   // 写入中，重试
-            decoded = decodeRecord(p)
-            let seqAfter = nxU64(p, NXLocateChannelLayout.offSeq)
-            if seqAfter == seqBefore { stable = true; break }
-        }
-        guard stable, let snap = decoded else {
-            return NXLocateResult(state: .invalidFrame, snapshot: nil)
-        }
+            OSMemoryBarrier()
+            let hb = nxF64(p, NXLocateChannelLayout.offHeartbeat)
+            let age = NXClock.now - hb
+            let snap = decodeRecord(p, heartbeatAge: hb > 0 ? max(0, age) : .infinity)
+            OSMemoryBarrier()
+            guard nxU64(p, NXLocateChannelLayout.offSeq) == seqBefore else { continue }
 
-        // ⑨ 心跳判活
-        let hb = nxF64(p, NXLocateChannelLayout.offHeartbeat)
-        if hb <= 0 {
-            return NXLocateResult(state: .waiting, snapshot: snap)
-        }
-        let age = NXClock.now - hb
-        if age <= NXLocateChannelLayout.heartbeatReadyMax {
-            return NXLocateResult(state: .ready, snapshot: snap)
-        }
-        if age <= NXLocateChannelLayout.heartbeatStaleMax {
+            // Use the heartbeat from the committed record, not from a subsequent write.
+            guard hb.isFinite, hb >= 0, age >= -NXChannelTiming.futureTolerance else {
+                return NXLocateResult(state: .invalidFrame, snapshot: nil)
+            }
+            if hb == 0 { return NXLocateResult(state: .waiting, snapshot: nil) }
+            if age > NXLocateChannelLayout.heartbeatStaleMax {
+                return NXLocateResult(state: .gone, snapshot: nil)
+            }
+            if snap.hasFix && !NXMapViewport.contains(x: snap.x, y: snap.y) {
+                return NXLocateResult(state: .invalidFrame, snapshot: nil)
+            }
+            if age <= NXLocateChannelLayout.heartbeatReadyMax {
+                return NXLocateResult(state: .ready, snapshot: snap)
+            }
             return NXLocateResult(state: .stale(age: age), snapshot: snap)
         }
-        return NXLocateResult(state: .gone, snapshot: nil)
+        return NXLocateResult(state: .invalidFrame, snapshot: nil)
     }
 
-    private static func decodeRecord(_ p: UnsafeRawPointer) -> NXLocateSnapshot {
+    private static func decodeRecord(_ p: UnsafeRawPointer, heartbeatAge: Double) -> NXLocateSnapshot {
         let flags = nxU32(p, NXLocateChannelLayout.offFlags)
         let fixFlags = nxU32(p, NXLocateChannelLayout.recordOffset + NXLocateChannelLayout.recOffFixFlags)
-        let hb = nxF64(p, NXLocateChannelLayout.offHeartbeat)
         return NXLocateSnapshot(
             x: nxF64(p, NXLocateChannelLayout.recordOffset + NXLocateChannelLayout.recOffX),
             y: nxF64(p, NXLocateChannelLayout.recordOffset + NXLocateChannelLayout.recOffY),
@@ -197,7 +196,7 @@ public enum NXLocateReader {
             hasFix: (fixFlags & NXLocateChannelLayout.fixHasFix) != 0,
             coordStale: (fixFlags & NXLocateChannelLayout.fixCoordStale) != 0,
             fallbackActive: (flags & NXLocateChannelLayout.flagFallbackActive) != 0,
-            heartbeatAge: hb > 0 ? max(0, NXClock.now - hb) : .infinity
+            heartbeatAge: heartbeatAge
         )
     }
 }
@@ -208,7 +207,7 @@ public enum NXLocateReader {
 /// `NXMiniMapPlayer.shared.position`（13056 地图像素），供 NXRealMiniMap 绘制。
 ///
 /// 【投影规则（lead 定案）】
-///   - `mode == .network || .visual` 且 `hasFix` → 写 position
+///   - network / visual / stale 且 hasFix → 写 position，旧坐标降权显示
 ///   - 其余模式 / 无定位 → position = nil（组件显示「等待定位」）
 ///   - 通道 gone/unavailable/incompatible → position = nil
 ///
@@ -260,6 +259,7 @@ public final class NXLocateRuntime {
         unmap()
         state = .unavailable
         snapshot = nil
+        clearPlayerPosition()
     }
 
     deinit { timer?.invalidate() }
@@ -278,7 +278,8 @@ public final class NXLocateRuntime {
         guard let p = mapped else { return }
 
         let result = NXLocateReader.decode(p)
-        if state != result.state { state = result.state }
+        let previous = state
+        if previous != result.state { state = result.state }
         if snapshot != result.snapshot { snapshot = result.snapshot }
 
         switch result.state {
@@ -286,28 +287,35 @@ public final class NXLocateRuntime {
             // 通道死了/版本不符：释放映射，下次 poll 重开；清掉玩家位置。
             unmap()
             clearPlayerPosition()
-        case .waiting, .invalidFrame:
-            // 写端活着但还没有有效帧：清位置（不要显示猜测坐标）。
+        case .waiting, .invalidFrame, .initFailed:
+            // A writer can exit before the first heartbeat or with an odd seq. An
+            // unlinked mapping never sees the replacement writer under the same name.
+            if previous == .waiting || previous == .invalidFrame { unmap() }
             clearPlayerPosition()
         case .ready, .stale, .dataStale:
             applyToPlayer(result.snapshot)
         }
     }
 
-    /// 投影到小地图。只有 network/visual 且 hasFix 才算有效定位。
-    private func applyToPlayer(_ snap: NXLocateSnapshot?) {
+    func applyToPlayer(_ snap: NXLocateSnapshot?) {
         guard let snap, snap.hasFix,
-              snap.mode == .network || snap.mode == .visual else {
+              snap.mode == .network || snap.mode == .visual || snap.mode == .stale,
+              NXMapViewport.contains(x: snap.x, y: snap.y) else {
             clearPlayerPosition()
             return
         }
         // 13056 大地图像素——直接给，零转换。
-        NXMiniMapPlayer.shared.position = CGPoint(x: snap.x, y: snap.y)
+        let player = NXMiniMapPlayer.shared
+        let point = CGPoint(x: snap.x, y: snap.y)
+        let stale = snap.coordStale || snap.mode == .stale || snap.heartbeatAge > NXLocateChannelLayout.heartbeatReadyMax
+        if player.isStale != stale { player.isStale = stale }
+        if player.position != point { player.position = point }
         // heading 单位未确证 → 保持 nil（只画点不画箭头）。
-        NXMiniMapPlayer.shared.heading = nil
+        if player.heading != nil { player.heading = nil }
     }
 
     private func clearPlayerPosition() {
+        if NXMiniMapPlayer.shared.isStale { NXMiniMapPlayer.shared.isStale = false }
         if NXMiniMapPlayer.shared.position != nil {
             NXMiniMapPlayer.shared.position = nil
         }
