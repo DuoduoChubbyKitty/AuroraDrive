@@ -285,13 +285,17 @@ struct MemoryProbe::Impl {
     };
     mutable std::vector<std::uintptr_t> scan_objects_, chunk_objects_, scan_vptrs_;
     mutable std::vector<std::size_t> scan_read_order_;
+    // 轮转校验：待读子集（地址失配槽位 + 本轮轮到的命中槽位）与游标。
     mutable std::vector<std::uint8_t> scan_page_bytes_;
-    // Registry-slot indexing keeps this cache compact. Address AND current vptr
-    // must match, so same-generation address reuse cannot retain a stale type.
+    mutable std::vector<std::size_t> scan_read_subset_;
+    mutable std::size_t scan_validation_cursor_{};
+    // Registry-slot indexing keeps this cache compact. Address AND vptr must
+    // match, but the vptr is only re-read for misses plus a rotating 1/N slice
+    // of hits each cycle (see FindObjectsByClasses); same-generation address
+    // reuse still invalidates immediately because the address stops matching.
     mutable std::vector<CachedClass> scan_classes_;
     mutable std::vector<std::string> scan_class_names_, scan_slot_names_;
     mutable std::unordered_map<const std::string*, std::size_t> scan_slots_;
-    mutable std::uint64_t scan_random_{0x9e3779b97f4a7c15ULL};
 
     // 查询缓冲及布局缓存非线程安全，仅由发布线程使用。
     mutable ArraySnapshot generation_;
@@ -643,23 +647,48 @@ std::unordered_map<std::string, std::vector<ProbeObject>> MemoryProbe::FindObjec
             return object_addresses[left] < object_addresses[right];
         });
     }
+    // ── 轮转抽样校验：只重读「地址失配槽位 + 1/N 的缓存命中」的 vptr ──────────
+    // 全量重读约 21K 页（43 万注册表槽）单周期约 50ms，5Hz 下占 25% 单核。
+    // 类缓存按「槽位地址 + vptr」双匹配：地址复用会立即失配重读；类型翻转只
+    // 表现为同地址上的 vptr 变化，轮转抽样（默认 N=8，每条目约 1.6s 轮到一次）
+    // 足以捕获。世界/关卡切换由 ObserveGeneration 清空整个缓存，天然回到全量。
+    auto& cached_classes = impl_->scan_classes_;
+    cached_classes.resize(object_addresses.size());
+    const auto stride = std::max<std::size_t>(impl_->config.scan_validation_stride, 1);
+    const auto total = read_order.size();
+    if (impl_->scan_validation_cursor_ > total) impl_->scan_validation_cursor_ = 0;
+    const auto block = (total + stride - 1) / stride;
+    const auto slice_end =
+        std::min<std::size_t>(total, impl_->scan_validation_cursor_ + block);
+    auto& subset = impl_->scan_read_subset_;
+    subset.clear();
+    for (std::size_t position = 0; position < total; ++position) {
+        const auto index = read_order[position];
+        if (cached_classes[index].object == object_addresses[index] &&
+            (position < impl_->scan_validation_cursor_ || position >= slice_end)) {
+            continue;  // 缓存命中且不在本轮校验窗口：直接信任缓存里的类
+        }
+        subset.push_back(index);  // 地址失配（新对象/读失败重试）或轮到校验
+    }
+    impl_->scan_validation_cursor_ = slice_end >= total ? 0 : slice_end;
+
     auto& vptrs = impl_->scan_vptrs_;
     vptrs.assign(object_addresses.size(), 0);
     const auto page_size = static_cast<std::size_t>(getpagesize());
     auto& page_bytes = impl_->scan_page_bytes_;
     page_bytes.resize(page_size);
-    for (std::size_t begin = 0; begin < read_order.size();) {
-        const auto first = object_addresses[read_order[begin]];
+    for (std::size_t begin = 0; begin < subset.size();) {
+        const auto first = object_addresses[subset[begin]];
         const auto page = first / page_size;
         std::size_t end = begin + 1;
-        while (end < read_order.size() && object_addresses[read_order[end]] / page_size == page) {
+        while (end < subset.size() && object_addresses[subset[end]] / page_size == page) {
             ++end;
         }
-        const auto last = object_addresses[read_order[end - 1]];
+        const auto last = object_addresses[subset[end - 1]];
         const auto bytes = static_cast<std::size_t>(last - first) + sizeof(std::uintptr_t);
         const bool read = ue5mem::ReadMemoryInto(first, page_bytes.data(), bytes);
         for (std::size_t position = begin; position < end; ++position) {
-            const auto index = read_order[position];
+            const auto index = subset[position];
             if (read) {
                 std::memcpy(&vptrs[index], page_bytes.data() + object_addresses[index] - first,
                             sizeof(vptrs[index]));
@@ -669,38 +698,27 @@ std::unordered_map<std::string, std::vector<ProbeObject>> MemoryProbe::FindObjec
         }
         begin = end;
     }
-
-    auto& cached_classes = impl_->scan_classes_;
-    cached_classes.resize(object_addresses.size());
-    // Validate 256 previous-frame cache hits against fresh object reads. This
-    // sampling is additional to checking every current address and vptr below.
-    std::size_t checks = 0;
-    for (std::size_t attempt = 0; checks < 256 && attempt < 4096 && !read_order.empty(); ++attempt) {
-        auto& random = impl_->scan_random_;
-        random ^= random << 13; random ^= random >> 7; random ^= random << 17;
-        const auto index = read_order[random % read_order.size()];
+    // 校验结果回写：vptr 未变 → 缓存续期；变了（类型翻转）→ 立即重解析；
+    // 读取失败（vptr==0）→ 清空条目，下一周期作为失配重试。
+    for (const auto index : subset) {
         auto& cached = cached_classes[index];
-        if (cached.object != object_addresses[index] || cached.vptr != vptrs[index]) continue;
-        std::uintptr_t fresh_vptr = 0;
-        if (!ReadAt(cached.object, fresh_vptr)) continue;
-        ++checks;
-        if (impl_->ClassFromVptr(fresh_vptr) != cached.name) {
+        const auto object = object_addresses[index];
+        const auto vptr = vptrs[index];
+        if (cached.object == object && cached.vptr == vptr) continue;
+        if (vptr == 0) {
             cached = {};
+            continue;
         }
+        cached = {object, vptr, impl_->ClassFromVptr(vptr)};
     }
 
     std::size_t remaining = buckets.size();
     std::vector<bool> full(buckets.size(), false);
     // 每个类都收满 limit 后就没有继续扫的必要（典型是 limit=32、场景里同类别很多）。
     const auto visit = [&](std::size_t index) -> bool {
-        const auto object = object_addresses[index];
-        const auto vptr = vptrs[index];
-        if (object == 0) return true;
-        auto& cached = cached_classes[index];
-        if (cached.object != object || cached.vptr != vptr) {
-            cached = {object, vptr, impl_->ClassFromVptr(vptr)};
-        }
-        const std::string* name = cached.name;
+        if (object_addresses[index] == 0) return true;
+        // vptr 的读取与缓存刷新已在抽样阶段完成；这里只消费缓存结果。
+        const std::string* name = cached_classes[index].name;
         if (name == nullptr) return true;
         // 精确匹配：键就是 ClassOf 命中的那个表内元素地址，与 FindObjectsByClass
         // 的 `*name != class_name` 是同一判据（同一次 lower_bound 命中），禁止 substring。
@@ -708,6 +726,7 @@ std::unordered_map<std::string, std::vector<ProbeObject>> MemoryProbe::FindObjec
         if (found == slot_by_class_address.end()) return true;
         const std::size_t slot = found->second;
         if (full[slot]) return true;
+        const auto object = object_addresses[index];
         buckets[slot].push_back({object, *name});
         if (buckets[slot].size() >= limit_per_class) {
             full[slot] = true;
@@ -844,7 +863,6 @@ PropertyValue MemoryProbe::ReadStructField(
         // 相机 POV 的 Location/Rotation 就是这样被判成「不可用」的
         // （PID 89900 实测 FMinimalViewInfo: Location@0 elem=24、Rotation@24 elem=24）。
         if (leaf_size == 24) {
-            if (!IsMappedRange(address, 24)) return leaf;
             double xyz[3]{};
             if (!ReadAt(address, xyz[0]) || !ReadAt(address + 8, xyz[1]) ||
                 !ReadAt(address + 16, xyz[2])) {
@@ -860,7 +878,6 @@ PropertyValue MemoryProbe::ReadStructField(
             return leaf;
         }
         if (leaf_size == 12) {
-            if (!IsMappedRange(address, 12)) return leaf;
             float xyz[3]{};
             if (!ReadAt(address, xyz[0]) || !ReadAt(address + 4, xyz[1]) ||
                 !ReadAt(address + 8, xyz[2])) {
@@ -876,7 +893,6 @@ PropertyValue MemoryProbe::ReadStructField(
             return leaf;
         }
         if (leaf_size == 8) {
-            if (!IsMappedRange(address, 8)) return leaf;
             std::uint64_t raw = 0;
             if (!ReadAt(address, raw)) return leaf;
             double as_double = 0.0;
@@ -886,7 +902,6 @@ PropertyValue MemoryProbe::ReadStructField(
             leaf.double_value = as_double;
             return leaf;
         }
-        if (!IsMappedRange(address, sizeof(float))) return leaf;
         float as_float = 0.0f;
         if (!ReadAt(address, as_float) || !std::isfinite(as_float)) return leaf;
         leaf.kind = PropertyValue::Kind::kFloat;
@@ -1017,7 +1032,6 @@ PropertyValue ReadPropertySlot(std::uintptr_t object, const PropertySlot& slot) 
     // 真机实测同一组件同一偏移：double 读 (-481.451, -56.756, 151.497)，
     // float 读 (-3.07e21, -3.97, 1.13e8)。所以必须先判 24 字节走 double。
     if (slot.element_size == 24) {
-        if (!IsMappedRange(address, 24)) return value;
         double xyz[3]{};
         if (!ReadAt(address, xyz[0]) || !ReadAt(address + 8, xyz[1]) ||
             !ReadAt(address + 16, xyz[2])) {
@@ -1034,7 +1048,6 @@ PropertyValue ReadPropertySlot(std::uintptr_t object, const PropertySlot& slot) 
     }
 
     if (slot.element_size == 12) {
-        if (!IsMappedRange(address, 12)) return value;
         float xyz[3]{};
         if (!ReadAt(address, xyz[0]) || !ReadAt(address + 4, xyz[1]) ||
             !ReadAt(address + 8, xyz[2])) {
@@ -1050,7 +1063,6 @@ PropertyValue ReadPropertySlot(std::uintptr_t object, const PropertySlot& slot) 
         return value;
     }
     if (slot.element_size == 8) {
-        if (!IsMappedRange(address, 8)) return value;
         std::uint64_t raw = 0;
         if (!ReadAt(address, raw)) return value;
         const auto as_pointer = static_cast<std::uintptr_t>(raw);
@@ -1067,7 +1079,6 @@ PropertyValue ReadPropertySlot(std::uintptr_t object, const PropertySlot& slot) 
         return value;
     }
     if (slot.element_size == 1) {
-        if (!IsMappedRange(address, 1)) return value;
         std::uint8_t byte = 0;
         if (!ReadAt(address, byte)) return value;
         value.kind = PropertyValue::Kind::kBool;
@@ -1075,7 +1086,6 @@ PropertyValue ReadPropertySlot(std::uintptr_t object, const PropertySlot& slot) 
         return value;
     }
     // 4 字节及未知宽度：按 float 读（UE 最常见的数值类型）。
-    if (!IsMappedRange(address, sizeof(float))) return value;
     float as_float = 0.0f;
     if (!ReadAt(address, as_float)) return value;
     if (!std::isfinite(as_float)) return value;
@@ -1146,7 +1156,6 @@ namespace {
 bool ReadPointerAtOffset(std::uintptr_t object, std::uintptr_t offset,
                          std::uintptr_t& out) noexcept {
     if (object == 0 || offset == 0) return false;
-    if (!IsMappedRange(object + offset, sizeof(std::uintptr_t))) return false;
     return ReadPlausiblePointer(object + offset, out);
 }
 
@@ -1156,7 +1165,6 @@ bool ReadPointerAtOffset(std::uintptr_t object, std::uintptr_t offset,
 // 按 double 读是唯一正确的解释；按 float 读会得到 1e21 量级垃圾值。
 bool ReadLwcVector(std::uintptr_t address, float out[3]) noexcept {
     if (address == 0 || out == nullptr) return false;
-    if (!IsMappedRange(address, 24)) return false;
     double xyz[3]{};
     if (!ReadAt(address, xyz[0]) || !ReadAt(address + 8, xyz[1]) ||
         !ReadAt(address + 16, xyz[2])) {
@@ -1172,6 +1180,93 @@ bool ReadLwcVector(std::uintptr_t address, float out[3]) noexcept {
 }
 
 }  // namespace
+
+std::uintptr_t MemoryProbe::ReadActivePawnAddress() const {
+    if (!ready_) return 0;
+    if (impl_->config.gworld_address == 0) return 0;
+    const CameraChainLayout& chain = impl_->config.camera_chain;
+
+    // 前三跳与 ReadCameraView / ue5_nte_adapter 的 ReadCurrentPlayerLocation
+    // 相同：GWorld → GameInstance → LocalPlayers[0] → PlayerController。
+    // 偏移优先，读不到回退按属性名反射——与相机链的解析规则保持一致，
+    // 保证两个入口在任意 profile 状态下解析到同一个 controller。
+    std::uintptr_t world = 0;
+    if (!ReadAt(impl_->config.gworld_address, world) || !IsPlausiblePointer(world)) return 0;
+
+    std::uintptr_t game_instance = 0;
+    if (!ReadPointerAtOffset(world, chain.world_game_instance, game_instance)) {
+        const PropertyValue reflected = ReadProperty(world, "OwningGameInstance");
+        if (reflected.kind == PropertyValue::Kind::kObjectPtr && reflected.object_ptr != 0) {
+            game_instance = reflected.object_ptr;
+        }
+    }
+    if (game_instance == 0) return 0;
+
+    std::uintptr_t local_player = 0;
+    std::uintptr_t players_offset = chain.game_instance_local_players;
+    if (players_offset == 0) {
+        if (const auto reflected = FindPropertyOffset(game_instance, "LocalPlayers")) {
+            players_offset = *reflected;
+        }
+    }
+    if (players_offset != 0 && chain.tarray_offsets_present) {
+        const std::uintptr_t array_base = game_instance + players_offset;
+        std::uintptr_t players_data = 0;
+        std::uint32_t players_count = 0;
+        if (ReadAt(array_base + chain.tarray_data, players_data) &&
+            IsPlausiblePointer(players_data) &&
+            ReadAt(array_base + chain.tarray_num, players_count) &&
+            players_count > 0 && players_count <= 16) {
+            static_cast<void>(
+                ReadPlausiblePointer(players_data, local_player));
+        }
+    }
+
+    std::uintptr_t controller = 0;
+    if (local_player != 0) {
+        if (!ReadPointerAtOffset(local_player, chain.local_player_controller, controller)) {
+            for (const char* const field : {"PlayerController", "Controller"}) {
+                const PropertyValue value = ReadProperty(local_player, field);
+                if (value.kind == PropertyValue::Kind::kObjectPtr &&
+                    value.object_ptr != 0) {
+                    controller = value.object_ptr;
+                    break;
+                }
+            }
+        }
+    }
+    if (controller == 0) {
+        // 与 ReadCameraView 第 3 步相同的兼容回退：未知版本在 GameInstance 上
+        // 直接找 controller。正常情况不命中，保留只为与相机链行为对齐。
+        for (const char* const field : {"PlayerController", "FirstPlayerController",
+                                        "GamePlayerController"}) {
+            const PropertyValue value = ReadProperty(game_instance, field);
+            if (value.kind == PropertyValue::Kind::kObjectPtr &&
+                value.object_ptr != 0) {
+                controller = value.object_ptr;
+                break;
+            }
+        }
+    }
+    if (controller == 0) return 0;
+
+    // 最后一跳：AController::Pawn。偏移来自 profile 的 controller.pawn；
+    // 缺键或读不到时按属性名反射——AController::Pawn 是 UPROPERTY（引擎
+    // 自带 K2_GetPawn 即由它生成），客户端视角 AcknowledgedPawn 在换人
+    // 窗口里可能晚于 Pawn 更新，只作兜底。
+    std::uintptr_t pawn = 0;
+    if (!ReadPointerAtOffset(controller, chain.controller_pawn, pawn)) {
+        for (const char* const field : {"Pawn", "AcknowledgedPawn"}) {
+            const PropertyValue value = ReadProperty(controller, field);
+            if (value.kind == PropertyValue::Kind::kObjectPtr &&
+                value.object_ptr != 0) {
+                pawn = value.object_ptr;
+                break;
+            }
+        }
+    }
+    return pawn;
+}
 
 bool MemoryProbe::ReadCameraView(CameraView& out, std::string* reason) const {
     out = CameraView{};
@@ -1258,7 +1353,6 @@ bool MemoryProbe::ReadCameraView(CameraView& out, std::string* reason) const {
         std::uint32_t players_count = 0;
         if (ReadAt(array_base + chain.tarray_data, players_data) &&
             IsPlausiblePointer(players_data) &&
-            IsMappedRange(players_data, sizeof(std::uintptr_t)) &&
             ReadAt(array_base + chain.tarray_num, players_count) &&
             players_count > 0 && players_count <= 16) {
             static_cast<void>(
@@ -1330,9 +1424,8 @@ bool MemoryProbe::ReadCameraView(CameraView& out, std::string* reason) const {
         float location[3]{};
         float rotation[3]{};
         float fov = 0.0f;
-        if (IsMappedRange(pov_base, 24) && ReadLwcVector(pov_base + chain.pov_location, location) &&
+        if (ReadLwcVector(pov_base + chain.pov_location, location) &&
             ReadLwcVector(pov_base + chain.pov_rotation, rotation) &&
-            IsMappedRange(pov_base + chain.pov_fov, sizeof(float)) &&
             ReadAt(pov_base + chain.pov_fov, fov) && std::isfinite(fov)) {
             out.valid = true;
             out.location[0] = location[0];
@@ -1724,6 +1817,7 @@ ProbeConfig BuildProbeConfigFromLayout(
     // 相机段。pov.location 的合法值就是 0（POV 第一个字段），所以全部用 has()
     // 判存在性，不能靠值判空，否则一份正确的 profile 会被判成缺键。
     config.camera_chain.controller_player_camera_manager = find("controller.playerCameraManager");
+    config.camera_chain.controller_pawn = find("controller.pawn");
     config.camera_chain.camera_cache_private = find("cameraCachePrivate");
     config.camera_chain.camera_cache_pov = find("cameraCachePrivate.pov");
     config.camera_chain.pov_location = find("pov.location");

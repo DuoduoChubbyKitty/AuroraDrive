@@ -53,13 +53,15 @@ struct NXDrawerPanel: View {
     @State private var serviceInstalledNow = NXPermissionProbe.serviceInstalled
     @State private var serviceDetailNow = NXPermissionProbe.serviceDetail
 
-    /// 刷新自动注入状态的节拍。沿用 `MissionConsole` 的 `Timer.publish` 写法：
+    /// 设置和诊断分区共用的状态节拍。沿用 `MissionConsole` 的 `Timer.publish` 写法：
     /// 不新造定时器类型，也不引入 Combine 之外的依赖。
-    private let autoAttachTicker = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+    private let statusTicker = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     /// 回读系统服务安装态的节拍（1s 足够：装完由掌握消息的 sheet 侧关闭弹窗，
     /// 这里只负责让权限引导第 1 行在 1 秒内从「未安装」翻成「已安装」）。
     private let permissionTicker = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    /// ESP 快照（由 ticker 回写以触发 SwiftUI 刷新）。
+    @State private var espSnapshotNow: NXESPStatusSnapshot?
 
     private var settingsTab: NXSettingsTab {
         NXSettingsTab(rawValue: settingsTabRaw) ?? .permission
@@ -87,8 +89,12 @@ struct NXDrawerPanel: View {
         .clipped()
         // 自动注入三态每 0.5s 回读一次。provider 未注入（预览程序）时
         // 保持初始文案「等待游戏启动」，与真实空态语义一致。
-        .onReceive(autoAttachTicker) { _ in
-            if let provider = NXPanelHooks.shared.autoAttachStatusText {
+        .onChange(of: kind, initial: true) { _, kind in
+            if kind == .diag { refreshESPStatus() }
+        }
+        .onReceive(statusTicker) { _ in
+            if kind == .diag { refreshESPStatus() }
+            if kind == .settings, let provider = NXPanelHooks.shared.autoAttachStatusText {
                 autoAttachStateText = provider()
             }
         }
@@ -326,38 +332,59 @@ struct NXDrawerPanel: View {
 
     private func diag(availableHeight: CGFloat) -> some View {
         Group {
-            NXSectionCard(title: "链路", icon: "waveform.path.ecg") {
-                // 【如实显示】NextUI 侧拿不到真实推理频率：`NXFrameProbe` 与
-                // `/aurora_esp_v1` 的 fpsMilli 都封装在 Hub/Drive 的私有遥测里，
-                // 跨文件取用会把 NextPanels 绑到那两个正在改动的文件上。
-                // 因此这里显示占位符，不写死 15 —— 写死等于把设计目标伪装成测量值。
-                NXKVRow("推理频率", "— Hz")
-                NXKVRow("V3 推理", "4.8 ms · ANE")
-                NXKVRow("当前档位", model.mode.title)
-                NXKVRow("降级原因", "链路正常")
-                NXKVRow("捕获源", model.captureSource)
+            NXSectionCard(title: "ESP 显示", icon: "viewfinder") {
+                let wired = NXPanelHooks.shared.setESPDisplayEnabled != nil && NXPanelHooks.shared.espStatusSnapshot != nil
+                nxSwitchRow("屏幕显示 ESP 框", isOn: NXPanelHooks.shared.espToggleBinding(snapshot: $espSnapshotNow),
+                            enabled: wired, badge: !wired
+                                ? NXWiring.missing("预览无数据源")
+                                : NXWiring.live("运行时生效"))
+                if let snap = espSnapshotNow {
+                    NXKVRow("开关状态", snap.displayEnabled ? "开启" : "关闭")
+                    NXKVRow("通道", snap.channelName)
+                    NXKVRow("通道映射", snap.channelMapped ? "已映射" : "未映射")
+                    NXKVRow("写端 PID", snap.writerPid > 0 ? "\(snap.writerPid)" : "—")
+                    NXKVRow("实体数", snap.entityCount.map { "\($0)" } ?? "—")
+                    if let age = snap.heartbeatAgeSeconds {
+                        NXKVRow("心跳年龄", String(format: "%.0f ms", age * 1000))
+                    } else {
+                        NXKVRow("心跳年龄", "—")
+                    }
+                    NXKVRow("帧标志", "\(snap.frameInvalid ? "invalid" : "valid") · \(snap.reflectionReady ? "反射就绪" : "反射未就绪")")
+                    NXKVRow("碰撞观测", snap.collisionState)
+                    NXKVRow("最近 seq", snap.lastSeq.map { "\($0)" } ?? "—")
+                    NXKVRow("刷新限频", String(format: "%.0f Hz", snap.refreshHz))
+                    NXKVRow("渲染路径", snap.renderPath)
+                } else {
+                    NXKVRow("通道", "预览无数据源")
+                }
             }
-            NXSectionCard(title: "日志", icon: "text.alignleft") {
-                // 显示条数由「设置 → 开发者选项 → 日志级别」真实控制。
-                // 注意：这是**界面显示级**，后端 dlog 没有级别过滤（见文件头）。
-                ForEach(model.logs.suffix(logLevel.displayLimit)) { line in
-                    HStack(alignment: .top, spacing: 6) {
-                        Text(line.time).font(NXFont.mono(9.5))
-                            .foregroundStyle(NXColor.textTertiary)
-                        Text(line.text).font(NXFont.mono(10))
+            NXSectionCard(title: "ESP 日志", icon: "text.alignleft") {
+                let espLogs = NXPanelHooks.shared.espRecentLogs?() ?? []
+                if espLogs.isEmpty {
+                    Text("暂无 ESP 日志（开关切换、通道断开、数据过期等事件会记录在这里）")
+                        .font(.system(size: 10))
+                        .foregroundStyle(NXColor.textTertiary)
+                } else {
+                    ForEach(espLogs.suffix(60).indices, id: \.self) { index in
+                        let line = espLogs[index]
+                        Text(line)
+                            .font(NXFont.mono(9.5))
                             .foregroundStyle(NXColor.textSecondary)
+                            .lineLimit(1)
                     }
                 }
                 HStack(spacing: 6) {
-                    Text("显示 \(logLevel.title) · 最多 \(logLevel.displayLimit) 条")
+                    Text("ESP 事件环形缓冲 · 最近 \(min(60, espLogs.count))/\(espLogs.count) 条")
                         .font(.system(size: 10))
                         .foregroundStyle(NXColor.textTertiary)
-                    Spacer()
-                    Button("导出到剪贴板") { copyLogs() }
-                        .buttonStyle(NXGhostButtonStyle())
                 }
             }
         }
+    }
+
+    private func refreshESPStatus() {
+        let current = NXPanelHooks.shared.espStatusSnapshot?()
+        if espSnapshotNow != current { espSnapshotNow = current }
     }
 
     private func copyLogs() {
@@ -1163,4 +1190,76 @@ public final class NXPanelHooks {
     /// `AutoAttachCoordinator.shared.lastState.displayText`。
     /// nil = 预览程序 → 设置页状态行显示「等待游戏启动」（默认空态）。
     public var autoAttachStatusText: (() -> String)?
+
+    /// ESP 显示的实时状态快照。由主 target 注入（读 `ESPOverlayWindow` 的
+    /// 运行态：映射/写端/实体数/心跳/seq/标志/路径/开关）。nil = 预览程序
+    /// → ESP 面板显示「预览无数据源」，不造假值。
+    public var espStatusSnapshot: (() -> NXESPStatusSnapshot)?
+
+    /// 设置「ESP 显示」开关。由主 target 注入，写 `ESPOverlayWindow.shared`。
+    /// nil = 预览程序 → 开关禁用并标注。
+    public var setESPDisplayEnabled: ((Bool) -> Void)?
+
+    func espToggleBinding(snapshot: Binding<NXESPStatusSnapshot?>) -> Binding<Bool> {
+        Binding(
+            get: { snapshot.wrappedValue?.displayEnabled ?? self.espStatusSnapshot?().displayEnabled ?? false },
+            set: { on in
+                guard let set = self.setESPDisplayEnabled, let read = self.espStatusSnapshot else { return }
+                set(on)
+                // 同步回读实际状态，不等下一次 0.5s 轮询。
+                snapshot.wrappedValue = read()
+            }
+        )
+    }
+
+    /// ESP 专属日志快照（主 target 侧维护的环形缓冲）。nil = 预览程序 → 空列表。
+    public var espRecentLogs: (() -> [String])?
+}
+
+// MARK: - ESP 状态快照（跨 target 传输的纯数据）
+
+/// 诊断抽屉「ESP」面板显示的真实运行态。所有字段由主 target 填充。
+public struct NXESPStatusSnapshot: Equatable {
+    /// 用户开关（持久化在 UserDefaults）。
+    public var displayEnabled: Bool
+    /// shm 通道是否已映射。
+    public var channelMapped: Bool
+    /// 通道名。
+    public var channelName: String
+    /// 写端 PID（头部的 writerPid；未映射时 0）。
+    public var writerPid: Int
+    /// 最近一帧实体数（未映射/无帧时 nil）。
+    public var entityCount: Int?
+    /// 最近一帧心跳年龄（秒；未映射时 nil）。
+    public var heartbeatAgeSeconds: Double?
+    /// 最近一帧是否被标记 invalid。
+    public var frameInvalid: Bool
+    /// 最近一帧 reflectionReady。
+    public var reflectionReady: Bool
+    /// 碰撞三态文本（unknown/clear/hit）。
+    public var collisionState: String
+    /// 最近一帧的 seq。
+    public var lastSeq: UInt64?
+    /// 当前刷新限频 Hz（AURORA_ESP_REFRESH_HZ）。
+    public var refreshHz: Double
+    /// 当前渲染路径描述。
+    public var renderPath: String
+
+    public init(displayEnabled: Bool, channelMapped: Bool, channelName: String,
+                writerPid: Int, entityCount: Int?, heartbeatAgeSeconds: Double?,
+                frameInvalid: Bool, reflectionReady: Bool, collisionState: String,
+                lastSeq: UInt64?, refreshHz: Double, renderPath: String) {
+        self.displayEnabled = displayEnabled
+        self.channelMapped = channelMapped
+        self.channelName = channelName
+        self.writerPid = writerPid
+        self.entityCount = entityCount
+        self.heartbeatAgeSeconds = heartbeatAgeSeconds
+        self.frameInvalid = frameInvalid
+        self.reflectionReady = reflectionReady
+        self.collisionState = collisionState
+        self.lastSeq = lastSeq
+        self.refreshHz = refreshHz
+        self.renderPath = renderPath
+    }
 }

@@ -1,54 +1,50 @@
 # ESP 工具状态报告
 
-生成时间：2026-11-27 18:20
-游戏版本：1.5.1 (0.0.62)
+更新时间：2026-12-19（真实 in-world 验证）
+游戏版本：1.6.1（build 0.0.63；主二进制 579,130,080 B，mtime 2026-12-18 17:39）
+本轮工作树改动：未提交（由用户决定）
 
-## 已完成并验证
+## 已验证（本次真实游戏数据）
 
 | 能力 | 状态 | 证据 |
 | --- | --- | --- |
-| 定位进程内存 | ✅ | `task_for_pid` 无特权=5，sudo=0 |
-| 定位主二进制基址 | ✅ | 遍历内存区找 mach_header 0xfeedfacf |
-| 解析 GObjects/GWorld/FNamePool | ✅ | 三个符号各唯一命中 |
-| 枚举 ULevel::Actors | ✅ | 57 个 Actor（Updater_P 地图） |
-| 解析真实类名 | ✅ | `BP_CreatePlayer_Female_C` 等全部正确 |
-| 读世界坐标 | ✅ | `(0.0, -82.8, 76.0)` 等合理值 |
-| 可重复运行 | ✅ | 连跑 3 次输出一致，退出码 0 |
+| 主二进制基址 | ✅ | `proc_pidpath` + `proc_regionfilename` 选主映像；slide=0x4960000，`__TEXT` 0x104960000–0x114e8c000 |
+| 符号解析 1.6.1 | ✅ | `--symbol-profile 1.6.1`：运行时 GUObjectArray=0x117def560、GWorld=0x117e342b0、FNamePool=0x117ec8100 |
+| 对象枚举 | ✅ | 世界 `XL_map_bigworld_test`，Actors=1004 |
+| 相机 POV | ✅ | `PlayerController(BP_PlayerControllerBase_C) → PlayerCameraManager → CameraCachePrivate`；pos(37178.1,-2537.5,8632.4) rot(-5.0,-177.7,0.0) fov=80.0 |
+| 投影 / 归一化 | ✅ | 8 个可挂框实体 → JSON 7 个 NPC 框，全部在 [0,1]；远处 spawner 被剔除；同坐标去重 |
+| 通道发布 | ✅ | 真实 JSON → `esp_publish` rc=0（19 有效帧）→ `/aurora_esp_v1` |
+| Swift 无头读端 | ✅ | 最新源码探针：n=7 invalid=0 reflection=1 collision=0 stale=0；raw shm checker 13/13 PASS |
+| 陈旧帧 / 碰撞 / 心跳 | ✅ | `--max-age` → invalid/count=0；offCollision 显式写 unknown；seq/心跳加栅栏，mach 绝对秒 |
 
-## 阻塞：游戏停在更新器地图
+真实 JSON 7 个框示例（x/y 为左上角）：
 
-实测数据：
-```
-World 对象名 = "Updater_P"        ← 更新器地图，不是游戏主场景
-MatchState = "InProgress"         ← 更新器自己的模式在跑
-Actors 总数 = 57
-可挂框实体 = 2（BP_CreatePlayer_Female_C / Male_C）
-```
+- `NPC_Sub_fm_Simple_experiment_C` (0.766549, 0.368878, w 0.006654, h 0.021193)
+- `NPC_Sub_fm_Simple_discuss_C` (0.481229, 0.348190, w 0.010008, h 0.031877)
+- `NPC_Mass_mm_Simple_akimbostand_loop_C` ×2 (0.702094 / 0.473499)
+- `NPC_Sub_mm_Simple_checkorder_loop_C` (0.648988, 0.365765)
+- `NPC_Sub_fm_Simple_naotou_C` (0.773059, 0.369141)
+- `NPC_Sub_fm_Simple_crossstand_loop_C` (0.687646, 0.360998)
 
-排除的可能：
-- 不是「等网络」：主线程在 UE 主循环，无 recvfrom/poll 阻塞
-- 不是「卡死」：进程 RSS 稳定 434MB，CPU 正常，视频在循环播放
-- 不是「未登录」：内存里 AccessToken/PlayerId 全是 UE 引擎文档字符串
-- 不是「有弹窗挡住」：所有 widget 的 Visibility 都是 4，UPDATE 按钮等是旧实例
+投影复算（实际 `esp_projection.h`，相机与日志中 NPC 世界坐标）与日志中心/尺寸一致；深度 5,358–8,104 cm，1.8 m NPC 在 fov 80 / aspect 1.592 下的归一化高度 0.021–0.032 与实测一致。
 
-关键事实：
-1. 登录背景是 **UI 视频**（79 Video / 38 MediaPlayer 实例），不是 3D 渲染
-2. 场景里 4 个 LevelSequenceActor 的 `bAutoPlay` 全为 0，没在播
-3. CineCameraActor 位姿几何上指向角色**后方**（depth=-481），画面不由它渲染
-4. 游戏**从未写过任何存档文件** —— 这台机器上游戏从未进入过游戏世界
+## 构建与测试
 
-## 结论
+- `bash build.sh` → rc=0（仅 1 个既存未使用常量警告；另 1 个已在重构中使用）。
+- `protocol_test` 17 passed / 0 failed；`projection_test` 20 passed / 0 failed。
+- `bash tests/run_e2e.sh`（合成端到端，最新源码重建）→ 22 PASS / 0 FAIL。
+- 并发栅栏 ordering_test：15 passed / 0 failed；202,160 接受帧、0 错配（实现方报告）。
+- 真实数据：见上表；真实 JSON 经 esp_publish 的 Swift 探针与 raw checker 均通过。
 
-投影和画框**无法在更新器界面上验证**：屏幕像素是视频，场景坐标在另一个几何空间，
-两者没有对应关系。
+## 旧结论更正
 
-必须先让游戏进入正式地图：
-- 需要账号登录（14 个 SDK 映像，`WMLaohuMacSDK.bundle`）
-- 用户要求只允许内存操作、禁止模拟输入
-- 当前游戏内没有任何账号凭据
+2026-11-27 的 `Updater_P`/“完全打通”记录已被本次真实 in-world 结果取代。旧截图证据来自 `esp_probe_test_writer` 常量或手造 `REAL-TEST` JSON，不是真实游戏数据；旧字节签名在 1.6.1 已全部失效，符号改为 `--symbol-profile 1.6.1`。
 
-## 下一步可选方案
+## 已知限制 / 未验证
 
-A. 用户手动进一次游戏 → 我验证画框（最低风险，需用户在场）
-B. 写内存触发关卡切换（需往游戏进程写入，有封号/存档风险）
-C. 注入 dylib 在进程内调用 `ExecuteUbergraph_Updater_P`（需重签游戏，风险最高）
+- **玩家自身未枚举**：当前只遍历 `PersistentLevel->Actors`，玩家 Pawn 可能在流式关卡/其他 Level，故无自车框。
+- **相机 POV 仅在正式关卡有效**：在 `Updater_P` 等开始/更新器界面读到的是非 gameplay 数据（或未初始化值）。
+- **浮层实际窗口未打开**：遵守不创建全屏/覆盖窗口约束，仅无头验证到 `EspIpc.readFrame`。
+- 1.6.1 符号/布局为构建相关；游戏再更新需重新推导 profile。
+- 工作树改动未提交（`git status` dirty；由用户决定）。
+- 其他历史排查文档仍保留过程记录；当前状态以本文件与 README.md 为准。

@@ -180,6 +180,13 @@ struct NXPartyPanel: View {
         return parts.joined(separator: " · ")
     }
 
+    /// 空态主行颜色：初始化失败是故障态，用 danger 与普通灰区分；
+    /// 其余状态（未初始化/等待/空队伍）保持原有的三级灰。
+    private var emptyStateColor: Color {
+        if case .initFailed = state { return NXColor.danger }
+        return NXColor.textTertiary
+    }
+
     // MARK: 主体
 
     @ViewBuilder
@@ -187,12 +194,22 @@ struct NXPartyPanel: View {
         if records.isEmpty {
             // 空态必须说明「为什么空」，而不是留一片白。
             VStack(alignment: .leading, spacing: 5) {
-                Text(state.emptyEquipLabel)
+                Text(state.emptyPartyLabel)
                     .font(.system(size: NXFont.micro))
-                    .foregroundStyle(NXColor.textTertiary)
-                Text("通道未就绪时无法枚举上阵队伍；进入场景后自动恢复。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(NXColor.textTertiary.opacity(0.8))
+                    .foregroundStyle(emptyStateColor)
+                if case .initFailed(let diagnostic) = state {
+                    // 写端发布的原始诊断（英文）：如实展示、不翻译不编造。
+                    // 用户靠它区分「反射服务还没起来」与「Profile 符号解析失败」。
+                    Text(diagnostic)
+                        .font(NXFont.mono(10))
+                        .foregroundStyle(NXColor.danger.opacity(0.85))
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("通道未就绪时无法枚举上阵队伍；进入场景后自动恢复。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(NXColor.textTertiary.opacity(0.8))
+                }
             }
             .padding(.top, 6)
         } else if NXRenderMode.isOffscreen {
@@ -369,7 +386,7 @@ struct NXLoggedCharacterStrip: View {
     @ViewBuilder
     private var cards: some View {
         if records.isEmpty {
-            Text(state.emptyEquipLabel)
+            Text(state.emptyPartyLabel)
                 .font(.system(size: 10))
                 .foregroundStyle(NXColor.textTertiary)
                 .lineLimit(1)

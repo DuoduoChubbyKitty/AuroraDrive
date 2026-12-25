@@ -77,7 +77,9 @@ constexpr const char* kVtableFileName = "nte-class-vtables.json";
 constexpr auto kEnginePollInterval = std::chrono::seconds(2);
 constexpr int kEnginePollRounds = 240;  // 8 分钟
 
-constexpr auto kPublishInterval = std::chrono::milliseconds(400);
+// 【ESP 推送节流】对象扫描本身很贵，不能按帧率跑：默认 200ms（5Hz）扫描
+// 一次并发布。UI 侧按 10Hz 读取、靠 seq 世代号判断是不是同一帧。
+constexpr auto kPublishInterval = std::chrono::milliseconds(200);
 
 namespace {
 
@@ -95,6 +97,7 @@ struct RuntimeState {
     ~RuntimeState() noexcept;
     void Stop() noexcept;
     bool WaitUntil(std::chrono::steady_clock::time_point deadline);
+    bool WaitForBudget(const anomaly::macos::BackendWorkBudget& budget);
 
     std::atomic<bool> started{false};
     std::atomic<bool> ready{false};
@@ -108,6 +111,9 @@ struct RuntimeState {
     std::atomic<std::uint64_t> published_frames{0};
     std::atomic<std::uint64_t> last_publish_ms{0};
     std::atomic<std::uint32_t> camera_failures{0};
+    // 当前 Pawn 解析失败次数。失败时 SELF 过滤回退为框全部候选（旧行为），
+    // 计数用于事后从崩溃转储里区分「4 个框是过滤失效」还是「本来就该有 4 个」。
+    std::atomic<std::uint32_t> pawn_failures{0};
     // 自车速度（厘米/秒）。RL 的 reward 原始信号；0 也表示「还没读到」，
     // 调用方应结合 last_reason 判断是「静止」还是「读不到」。
     std::atomic<float> self_speed_cm_s{0.0f};
@@ -182,6 +188,17 @@ void RuntimeState::Stop() noexcept {
 bool RuntimeState::WaitUntil(std::chrono::steady_clock::time_point deadline) {
     std::unique_lock lock(wait_mutex);
     return wake.wait_until(lock, deadline, [this] { return stop.load(); });
+}
+
+// Like WaitUntil, return true only for shutdown. A pause keeps the worker and
+// its channel alive, and Stop() can interrupt the wait at any point.
+bool RuntimeState::WaitForBudget(const anomaly::macos::BackendWorkBudget& budget) {
+    while (!stop.load()) {
+        const auto pause = budget.CurrentPause();
+        if (pause.reason == anomaly::macos::BackendWorkBudget::Reason::None) return false;
+        if (WaitUntil(pause.until)) return true;
+    }
+    return true;
 }
 
 // 记录最近一次状态/原因（诊断用，不写日志以免每 200ms 刷屏）。
@@ -346,7 +363,7 @@ void ProbeWorker(RuntimeState& state, std::filesystem::path profile_path, std::f
     // 读到了什么」才能区分「引擎一直没初始化」和「布局读错了」。
     bool ready = false;
     for (int round = 0; round < kEnginePollRounds; ++round) {
-        if (state.stop.load() || budget->Exceeded() != anomaly::macos::BackendWorkBudget::Reason::None) return;
+        if (state.WaitForBudget(*budget)) return;
         if (probe->Initialize()) {
             ready = true;
             if (round > 0) {
@@ -419,8 +436,12 @@ void ProbeWorker(RuntimeState& state, std::filesystem::path profile_path, std::f
     using Clock = std::chrono::steady_clock;
     auto next_publish = Clock::now();
     auto last_camera_error = Clock::time_point::min();
+    auto last_pawn_error = Clock::time_point::min();
     std::uint32_t velocity_tick = 0;
-    while (!state.WaitUntil(next_publish) && budget->Exceeded() == anomaly::macos::BackendWorkBudget::Reason::None) {
+    // 【临时诊断（写入侧坐标冻结调查）】周期计数，仅给 esp-diag 行用，
+    // live test 定案后随诊断块一起移除。
+    std::uint64_t diagnostic_cycle = 0;
+    while (!state.WaitUntil(next_publish) && !state.WaitForBudget(*budget)) {
         next_publish += kPublishInterval * (1 + (Clock::now() - next_publish) / kPublishInterval);
         const anomaly::macos::BackendWorkBudget::Sample sample(*budget);
         state.object_count.store(probe->ObjectCount());
@@ -442,13 +463,33 @@ void ProbeWorker(RuntimeState& state, std::filesystem::path profile_path, std::f
 
         const auto objects_by_class = probe->FindObjectsByClasses(all_classes, 32);
 
+        // 当前被操控的 Pawn。每轮重新读：换人瞬间指针会切换，缓存会框错角色。
+        // 读不到时保持 0，SELF 过滤退回旧行为（框全部 AHTPlayerCharacter），
+        // 保证链路故障时浮层「多框」而不是「无框」——无框是更隐蔽的数据丢失。
+        const std::uintptr_t active_pawn = probe->ReadActivePawnAddress();
+        if (active_pawn == 0) {
+            state.pawn_failures.fetch_add(1);
+            const auto checked_at = Clock::now();
+            if (last_pawn_error == Clock::time_point::min() ||
+                checked_at - last_pawn_error >= std::chrono::seconds(20)) {
+                AppendProbeLog(OS_LOG_TYPE_ERROR,
+                                "active pawn unavailable; boxing all SELF candidates");
+                last_pawn_error = checked_at;
+            }
+        }
+
         // Keep the existing velocity source and fallback, without enumerating
         // properties or formatting a diagnostic record in the sampling loop.
         if (++velocity_tick % 10 == 0) {
             for (const auto& class_name : kSelfClasses) {
                 const auto found = objects_by_class.find(class_name);
                 if (found == objects_by_class.end() || found->second.empty()) continue;
-                const auto self = found->second.front().address;
+                // 速度必须取自当前被操控的 Pawn：编队常驻实例化后 front()
+                // 可能是任何队友，速度与 SELF 框选人不一致会污染 RL 的
+                // reward 信号。active_pawn 为 0 时回退第一个候选（旧行为），
+                // 保证链路故障时速度信号不消失。
+                const auto self = active_pawn != 0 ? active_pawn
+                                                   : found->second.front().address;
                 auto velocity = probe->ReadProperty(self, "Velocity");
                 if (velocity.kind != PropertyValue::Kind::kVector3) {
                     const auto movement = probe->ReadProperty(self, "CharacterMovement");
@@ -480,17 +521,33 @@ void ProbeWorker(RuntimeState& state, std::filesystem::path profile_path, std::f
                    entity.y + entity.height > 0.0f && entity.y < 1.0f;
         };
 
+        // 【临时诊断】首个成功读到世界坐标的实体（每周期重置）。用于在
+        // esp-diag 行里同时观察「实体世界坐标」与「投影结果」是否随场景变化。
+        float first_world[3]{};
+        std::uintptr_t first_world_actor = 0;
+        bool have_first_world = false;
         const auto collect = [&](const std::vector<std::string>& classes,
-                                 esp::Category category, const char* label) {
+                                 esp::Category category, const char* label,
+                                 std::uintptr_t only_address = 0) {
             for (const auto& class_name : classes) {
                 // 不用「空桶兜底」的函数级静态：Core 是手工映射运行的，
                 // 函数级动态初始化局部静态会被禁止（见 AGENTS.md 的 TLS 约束）。
                 const auto found = objects_by_class.find(class_name);
                 if (found == objects_by_class.end()) continue;
                 for (const auto& object : found->second) {
+                    // only_address 非零时只收地址精确匹配的对象。SELF 用它
+                    // 从整支编队里挑出被操控的那一个。
+                    if (only_address != 0 && object.address != only_address) continue;
                     if (entities.size() >= esp::kMaxEntities) return;
                     float world[3]{};
                     if (!probe->ReadWorldLocation(object.address, world)) continue;
+                    if (!have_first_world) {
+                        first_world[0] = world[0];
+                        first_world[1] = world[1];
+                        first_world[2] = world[2];
+                        first_world_actor = object.address;
+                        have_first_world = true;
+                    }
                     esp::Entity entity;
                     if (!ProjectEntity(camera, world, category, label, entity)) continue;
                     if (!is_visible_entity(entity)) continue;
@@ -498,11 +555,48 @@ void ProbeWorker(RuntimeState& state, std::filesystem::path profile_path, std::f
                 }
             }
         };
-        collect(kSelfClasses, esp::Category::kSelfVehicle, "SELF");
+        // SELF 只框当前被操控的角色：异环把整支编队（4 人）都实例化为
+        // AHTPlayerCharacter 常驻世界（EquipmentManager Phase A 取证亦证实），
+        // 按类名收集会全部命中。active_pawn 为 0 表示链路读不到，
+        // 此时退回旧行为框全部候选，由上面的限频日志暴露原因。
+        collect(kSelfClasses, esp::Category::kSelfVehicle, "SELF", active_pawn);
         collect(kVehicleClasses, esp::Category::kVehicle, "VEHICLE");
         collect(kPedestrianClasses, esp::Category::kPedestrian, "NPC");
         collect(kItemClasses, esp::Category::kItem, "ITEM");
         collect(kHazardClasses, esp::Category::kHazard, "HAZARD");
+
+        // 【临时诊断（写入侧坐标冻结调查）】每周期打印相机 POV、active pawn、
+        // 首个实体的世界坐标与首个投影框。stderr 之外同时走 os_log（公开级别），
+        // GUI 启动丢 stderr 时可用 log stream 兜底。定案后整块移除。
+        {
+            char first[128] = "none";
+            if (have_first_world) {
+                std::snprintf(first, sizeof(first), "actor=%#lx world=(%.1f,%.1f,%.1f)",
+                              static_cast<unsigned long>(first_world_actor), first_world[0],
+                              first_world[1], first_world[2]);
+            }
+            char box[64] = "box=<none>";
+            if (!entities.empty()) {
+                std::snprintf(box, sizeof(box), "box=(%.4f,%.4f,%.4f,%.4f)", entities[0].x,
+                              entities[0].y, entities[0].width, entities[0].height);
+            }
+            char line[512];
+            const int written = std::snprintf(
+                line, sizeof(line),
+                "[esp-diag] cycle=%llu pawn=%#lx cam=(%.1f,%.1f,%.1f) rot=(%.1f,%.1f,%.1f) "
+                "fov=%.1f ents=%zu %s %s",
+                static_cast<unsigned long long>(diagnostic_cycle),
+                static_cast<unsigned long>(active_pawn), camera.location[0],
+                camera.location[1], camera.location[2], camera.rotation[0],
+                camera.rotation[1], camera.rotation[2], camera.fov_degrees, entities.size(),
+                first, box);
+            if (written > 0) {
+                std::fprintf(stderr, "%s\n", line);
+                std::fflush(stderr);
+                os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO, "%{public}s", line);
+            }
+        }
+        ++diagnostic_cycle;
 
         const std::uint32_t flags = (1u << 1);  // kFlagReflectionReady
         if (probe->PublishEspEntities(entities, flags) > 0) {
@@ -566,4 +660,3 @@ MemoryProbeRuntimeStatus QueryMemoryProbeRuntime() {
 }
 
 }  // namespace ue5mem
-

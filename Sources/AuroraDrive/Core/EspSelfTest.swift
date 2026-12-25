@@ -20,7 +20,49 @@
 //    AURORA_UI_LOCAL=1 ./AuroraDriveUI --esp-selftest
 // ============================================================================
 
+import AppKit
+import AuroraNextUI
 import Foundation
+import SwiftUI
+import QuartzCore
+
+/// Read existing channels only. A live heartbeat alone is not a published frame.
+@MainActor
+func runAnomalyChannelCheck() -> Bool {
+    let panel = NXAnomalyRuntime()
+    let reader = EspChannelReader()
+    defer { reader.detach() }
+    var previous: (pid: Int, seq: UInt64)?
+    var advancing = false
+    for sample in 1...3 {
+        panel.pollPanelChannels()
+        print("[\(sample)] party=\(panel.charState) records=\(panel.charRecords.count) " +
+              "equipment=\(panel.equipState) items=\(panel.equipItems.count) ui=\(panel.uiState)")
+        let now = ProcessInfo.processInfo.systemUptime
+        reader.attachIfNeeded(now: now)
+        advancing = false
+        if let frame = reader.readFrame(now: now),
+           let header = reader.channelDiagnostics(now: ProcessInfo.processInfo.systemUptime) {
+            let age = String(format: "%.1f", header.heartbeatAge * 1000)
+            print("[\(sample)] esp pid=\(header.writerPid) seq=\(header.seq) " +
+                  "count=\(frame.entities.count) heartbeat_ms=\(age) invalid=\(frame.isInvalid)")
+            if !frame.heartbeatStale && !frame.isInvalid && !frame.entities.isEmpty {
+                if let previous {
+                    advancing = previous.pid == header.writerPid && header.seq > previous.seq
+                }
+                previous = (header.writerPid, header.seq)
+            }
+        } else {
+            print("[\(sample)] esp no stable frame (\(reader.debugState))")
+        }
+        if sample < 3 { Thread.sleep(forTimeInterval: 1.1) }
+    }
+    for diagnostic in panel.pendingChannelDiagnostics { print(diagnostic) }
+    let partyReady = panel.charState == .ready && !panel.charRecords.isEmpty
+    let equipmentReady = panel.equipState == .ready
+    print("party_ready=\(partyReady) equipment_ready=\(equipmentReady) esp_advancing=\(advancing)")
+    return partyReady && equipmentReady && advancing
+}
 
 /// ESP 通道自检。返回失败项数（0 = 全过）。
 ///
@@ -152,6 +194,33 @@ func runEspSelfTest() -> Int {
     ok(EspCollisionState.clear.observation == false, "B15b clear → false（抑制推断）")
     ok(EspCollisionState.hit.observation == true, "B15c hit → true（采信观测）")
 
+    // A cached payload must not freeze either timestamp or freshness.
+    let seq = reader.channelDiagnostics(now: now)?.seq
+    let repeatFrame = reader.readFrame(now: now + 0.75)
+    ok(repeatFrame?.entities == saneFrame?.entities && repeatFrame?.readAtUptime == now + 0.75 &&
+       repeatFrame?.heartbeatStale == false, "B16 同代复读更新时刻，0.75s 仍新鲜")
+    ok(reader.readFrame(now: now + 0.76)?.heartbeatStale == true &&
+       reader.readFrame(now: now + 1.25)?.heartbeatStale == true,
+       "B17 同代复读仍会过期，1.25s 未断开")
+    ok(reader.readFrame(now: now + 1.26) == nil && !reader.isOpen &&
+       reader.channelDiagnostics(now: now + 1.26) == nil, "B18 超时解映射并丢弃诊断缓存")
+    writer.publish(sample, flags: 0, heartbeat: now + 1.3)
+    reader.resetBackoff()
+    ok(reader.attachIfNeeded(now: now + 1.3) && reader.readFrame(now: now + 1.3)?.entities.count == sample.count &&
+       reader.channelDiagnostics(now: now + 1.3)?.seq != seq, "B19 重连获得新一代帧")
+
+    // 【冻结回归】真实写端（Anomaly esp_writer）有独立心跳线程：发布停止时
+    // heartbeat 仍被刷新，只有 seq 停止前进。构造这个形态验证读端能识别
+    // 「通道活着但数据冻结」，而不是把最后一帧永远当健康帧复用。
+    writer.refreshHeartbeat(now + 2.06)
+    let frozen = reader.readFrame(now: now + 2.06)
+    ok(frozen?.heartbeatStale == false && frozen?.generationStale == true &&
+       frozen?.entities.count == sample.count,
+       "B20 心跳仍新鲜但世代冻结 → generationStale（浮层清空判据）")
+    writer.publish(sample, flags: 0, heartbeat: now + 2.1)
+    ok(reader.readFrame(now: now + 2.1)?.generationStale == false,
+       "B21 新世代发布后解除冻结标记")
+
     // ══════════════════════════════════════════════════════════════════
     // C. 坐标转换
     // ══════════════════════════════════════════════════════════════════
@@ -221,6 +290,135 @@ func runEspSelfTest() -> Int {
        "D6 ESP 浮层默认关（红线：不默认创建全屏尺寸窗口）",
        "default=\(overlaySpec?.defaultValue ?? "缺失")")
 
+    // ══════════════════════════════════════════════════════════════════
+    // E. 冻结回归：位置变化 → revision → Canvas 重绘
+    //    （2026-12-23 实测症状：通道 seq 前进、count 恒定，但框停在初始位置
+    //     不跟角色。这组测试逐环验证「位置变了 → 模型感知 → 视图重画」。）
+    // ══════════════════════════════════════════════════════════════════
+    section("E. 冻结回归：位置变化 → revision → Canvas 重绘")
+
+    // E1：模型层——只有位置（x/y）变化、数量/颜色/标签全相同，revision 也必须 +1。
+    //     直接对应「角色移动 → 框要跟着动」：Equatable 是编译器合成的逐字段比较，
+    //     位置变了数组就不等。若这里失败，Canvas 不重绘是模型层先比后写挡掉的。
+    let posA = [EspEntity(x: 0.10, y: 0.10, width: 0.05, height: 0.08,
+                          red: 0, green: 1, blue: 1, category: .selfVehicle, label: "SELF")]
+    let posB = [EspEntity(x: 0.30, y: 0.45, width: 0.05, height: 0.08,
+                          red: 0, green: 1, blue: 1, category: .selfVehicle, label: "SELF")]
+    let moveModel = ESPOverlayModel()
+    moveModel.update(entities: posA, state: "测试")
+    let moveRev1 = moveModel.revision
+    moveModel.update(entities: posA, state: "测试")
+    ok(moveModel.revision == moveRev1, "E1a 数据完全相同 → revision 不变（先比后写）")
+    moveModel.update(entities: posB, state: "测试")
+    ok(moveModel.revision == moveRev1 + 1, "E1b 仅位置变化 → revision +1",
+       "rev \(moveRev1) → \(moveModel.revision)")
+
+    // E2：全链路——写端发布 A → 共享内存 → 读端 → 模型；再发布 B（仅坐标不同），
+    //     读端必须解码出新坐标且模型 revision 再 +1。这条覆盖「写端在推进 seq、
+    //     但读端可能拿旧帧」的整条读链路。
+    reader.resetBackoff()
+    ok(reader.attachIfNeeded(now: now + 3.0), "E2a 读端重连自检通道", reader.debugState)
+    let followModel = ESPOverlayModel()
+    writer.publish(posA, flags: EspChannelFlags.reflectionReady, heartbeat: now + 3.0)
+    let frameA = reader.readFrame(now: now + 3.0)
+    ok(frameA != nil, "E2b 读到位置 A 的帧")
+    followModel.update(entities: frameA?.entities ?? [], state: "测试")
+    let followRev1 = followModel.revision
+    writer.publish(posB, flags: EspChannelFlags.reflectionReady, heartbeat: now + 3.1)
+    let frameB = reader.readFrame(now: now + 3.1)
+    ok(frameB != nil, "E2c 读到位置 B 的帧")
+    followModel.update(entities: frameB?.entities ?? [], state: "测试")
+    let movedX = frameB?.entities.first?.x ?? -1
+    ok(abs(movedX - 0.30) < 1e-6, "E2d 新帧实体坐标已变为 B",
+       "x=\(movedX)（应 0.30）")
+    ok(followModel.revision == followRev1 + 1, "E2e 位置变化穿透读链路 → revision +1",
+       "rev \(followRev1) → \(followModel.revision)")
+
+    // E3：渲染层——生产同款 NSHostingView + ESPOverlayCanvas 离屏出图对比。
+    //     观察链（@Observable revision → body 重算 → Canvas 闭包重画）只有
+    //     真出图才能验证：空模型、位置 A、位置 B 三张图必须两两不同。
+    //     若 A/B 两图相同 = 位置变化没有触发重绘（渲染层 bug，正是冻结症状）。
+    let renderModel = ESPOverlayModel()
+    let host = NSHostingView(rootView: ESPOverlayCanvas(model: renderModel)
+        .ignoresSafeArea()
+        .allowsHitTesting(false))
+    host.frame = NSRect(x: 0, y: 0, width: 160, height: 120)
+    func drainMainRunLoop(_ seconds: Double) {
+        let limit = Date().addingTimeInterval(seconds)
+        while Date() < limit {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+    func espRenderSnapshotPDF() -> Data {
+        // dataWithPDF 强制视图走一次完整绘制（不依赖窗口上屏），
+        // SwiftUI 的 body 重算先靠 runloop 泵一拍落地。
+        drainMainRunLoop(0.15)
+        return host.dataWithPDF(inside: host.bounds)
+    }
+    let emptyPDF = espRenderSnapshotPDF()
+    renderModel.update(entities: posA, state: "测试")
+    let renderPDF1 = espRenderSnapshotPDF()
+    renderModel.update(entities: posB, state: "测试")
+    let renderPDF2 = espRenderSnapshotPDF()
+    ok(!emptyPDF.isEmpty && emptyPDF != renderPDF1,
+       "E3a 空模型与位置 A 出图不同（离屏渲染管线真实出图）",
+       "\(emptyPDF.count)B vs \(renderPDF1.count)B")
+    ok(renderPDF1 != renderPDF2,
+       "E3b 位置 A→B 之后 Canvas 出图改变（观察链真实触发重绘）",
+       "\(renderPDF1.count)B vs \(renderPDF2.count)B")
+
+    // E3c/E3d：**自然重绘**（不走 dataWithPDF 的强制完整绘制）。
+    //
+    // ⚠️【教训 2026-12-25】旧版只有 E3a/E3b，而 dataWithPDF 会强制整树绘制，
+    //    把「revision 登记了观察、body 也重算了，但新建的 Canvas 与上一帧被判
+    //    相等 → 绘制闭包 0 次调用、像素停在首帧」的冻结掩盖成了绿灯。
+    //    这里改走 NSHostingView 自己的缓存显示路径（与窗口上屏同一套）：
+    //    清空 → 重新喂 A → 移到 B，像素必须真的跟着变；若 `ESPOverlayCanvas.body`
+    //    不把 revision 带进 `.id`，这几帧恒为 0 像素（已用合成数据复现）。
+    func espNaturalFrame() -> (count: Int, minX: Int) {
+        drainMainRunLoop(0.15)
+        let w = 160, h = 120
+        guard let bmp = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return (0, -1)
+        }
+        bmp.setFillColor(gray: 0.1, alpha: 1)
+        bmp.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: rep)
+            if let img = rep.cgImage {
+                bmp.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+        }
+        let p = bmp.data!.assumingMemoryBound(to: UInt8.self)
+        var count = 0, minX = w
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                if p[i+1] > 120 && p[i+2] > 120 && p[i] < 80 {
+                    count += 1
+                    if x < minX { minX = x }
+                }
+            }
+        }
+        return (count, count == 0 ? -1 : minX)
+    }
+    let naturalB1 = espNaturalFrame()
+    renderModel.clear(state: "测试")
+    let naturalCleared = espNaturalFrame()
+    renderModel.update(entities: posA, state: "测试")
+    let naturalA = espNaturalFrame()
+    renderModel.update(entities: posB, state: "测试")
+    let naturalB2 = espNaturalFrame()
+    ok(naturalB1.count > 0 && naturalA.count > 0 && naturalB2.count > 0,
+       "E3c 自然重绘：清空后重新喂数据，Canvas 绘制闭包真的被调用（不只是 body 重算）",
+       "B=\(naturalB1.count)px, 清空后喂A=\(naturalA.count)px, 再B=\(naturalB2.count)px")
+    ok(naturalCleared.count == 0 && naturalA.minX != naturalB2.minX && naturalA.count > 0,
+       "E3d 自然重绘：A→B 框的像素位置真的移动、清空后归零",
+       "清空=\(naturalCleared.count)px, minX A=\(naturalA.minX) B=\(naturalB2.minX)")
+
     print("\n═══ 结果：\(pass) 通过 / \(fail) 失败 ═══")
     return fail
 }
@@ -257,7 +455,7 @@ private func runEspReadExistingPass() -> Int {
     }
     ok(true, "R1 已映射外部通道", reader.debugState)
 
-    // 连续采样 20 帧、每帧间隔 50ms：既验证稳定性，也验证写端在推进
+    // 外部只读检查同样遵守读取上限。写端可以更慢，允许连续读到同一代。
     var observedCounts: [Int] = []
     var observedSeqs: [UInt64] = []
     var sampleLabels: [String] = []
@@ -273,11 +471,11 @@ private func runEspReadExistingPass() -> Int {
             for e in frame.entities where !e.label.isEmpty {
                 if sampleLabels.count < 3 { sampleLabels.append(e.label) }
             }
-            // seq 在头部，reader 没暴露；用「实体数 + 标签」间接确认在变化
+            if let header = reader.channelDiagnostics(now: now) { observedSeqs.append(header.seq) }
         } else {
             missed += 1
         }
-        if i < 19 { usleep(50_000) }
+        if i < 19 { Thread.sleep(forTimeInterval: 1 / AuroraFlags.espRefreshHz) }
     }
     ok(missed == 0, "R2 连续 20 次读取全部成功", "失败 \(missed) 次")
     ok(observedCounts.allSatisfy { $0 > 0 }, "R3 每帧实体数都 > 0",
@@ -293,6 +491,9 @@ private func runEspReadExistingPass() -> Int {
 
     ok(!sampleLabels.isEmpty, "R5 实体带标签（中文/英文均可）", "样例：\(sampleLabels)")
     ok(!firstFrameEntities.isEmpty, "R6 至少读到一条实体，可交给浮层绘制")
+    ok(observedSeqs.count == 20 && observedSeqs.first != observedSeqs.last &&
+       zip(observedSeqs, observedSeqs.dropFirst()).allSatisfy { $0 <= $1 },
+       "R7 写端 seq 前进且不倒退")
 
     // 打印前几条，便于人工核对（这是「读到的确实是我写的那几条」的直接证据）
     for (i, e) in firstFrameEntities.prefix(5).enumerated() {

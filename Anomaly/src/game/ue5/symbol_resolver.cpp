@@ -894,6 +894,7 @@ FeatureValidationResult ValidateNteEntitiesLayout(
     }
 
     const auto probe_count = (std::min)(actor_count, kMaximumSemanticActorProbe);
+    int plausible_bounds_actor_count = 0;
     for (std::int32_t index{}; index < probe_count; ++index) {
         const std::uint64_t slot = static_cast<std::uint64_t>(index) * sizeof(std::uintptr_t);
         std::uintptr_t actor{};
@@ -941,18 +942,27 @@ FeatureValidationResult ValidateNteEntitiesLayout(
                     "actor class name", error)) {
             return FeatureFailure(std::move(error));
         }
+        // 【1.6.1 修复】部分 actor 的根组件 Bounds 可能是全零（新建组件
+        // 尚未跑过 UpdateBounds、或 ISM 占位组件的 CalcBounds 返回空盒）。
+        // 旧逻辑遇到第一个这种 actor 就判整个 feature 失败；实际上只要
+        // **至少有一个** actor 的 bounds 合理，就可以证明布局偏移是对的。
+        // 跳过不合理的 actor，继续探测下一个；只有全部都不合理才失败。
         if (!FiniteVector(bounds_origin) || !FiniteVector(bounds_extent) ||
             std::ranges::any_of(bounds_extent, [](double value) {
                 return value <= 0.0 || value > 1000000000.0;
             })) {
-            return FeatureFailure("actor bounds shape is implausible");
+            continue;
         }
+        plausible_bounds_actor_count++;
         static_cast<void>(mobility);
         static_cast<void>(internal_index);
         static_cast<void>(actor_name);
         static_cast<void>(class_index);
         static_cast<void>(class_name);
         return {true, {}};
+    }
+    if (plausible_bounds_actor_count == 0) {
+        return FeatureFailure("actor bounds shape is implausible");
     }
     return {true, {}};
 }

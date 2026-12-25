@@ -37,6 +37,15 @@ enum NXShm {
     }
 }
 
+// Heartbeats advance independently of table contents. Never retain a mapped pointer.
+struct NXTableRevision: Equatable {
+    let writerPID: UInt32
+    let seq: UInt64
+    let generation: UInt64
+    let builtAt: Double
+    let count: Int
+}
+
 // MARK: - 小端读取（偏移均为 8 字节对齐处，避免 Swift 未对齐 load 崩溃）
 
 @inline(__always) func nxU8(_ p: UnsafeRawPointer, _ o: Int) -> UInt8 { p.load(fromByteOffset: o, as: UInt8.self) }
@@ -96,6 +105,11 @@ public enum NXChannelState: Equatable {
     case gone                 // 心跳 > 1.25s / WriterGone：清空
     case incompatible         // magic / version / 几何不符
     case invalidFrame         // 本帧不可用：丢弃整帧，保留上一帧
+    // 写端存活、通道在，但发布了明确的初始化失败诊断（头部 status_text ≠
+    // "starting"，如 Profile 符号解析失败 / 反射服务不可用）。携带写端原文
+    // 供面板如实展示——error_code 恒为 NOT_READY，与「还在初始化」同码，
+    // status_text 是唯一可区分的信号。
+    case initFailed(String)
 
     public var label: String {
         switch self {
@@ -107,6 +121,7 @@ public enum NXChannelState: Equatable {
         case .gone: "核心未加载"
         case .incompatible: "版本不兼容"
         case .invalidFrame: "数据暂不可用"
+        case .initFailed: "数据源初始化失败"
         }
     }
 
@@ -120,6 +135,24 @@ public enum NXChannelState: Equatable {
         case .dataStale: "已连接 · 数据未更新"
         case .incompatible: "版本不兼容 · 快照为空"
         case .invalidFrame: "数据暂不可用"
+        case .initFailed: "数据源初始化失败 · 快照为空"
+        }
+    }
+
+    /// 队伍区空态文案。与 `emptyEquipLabel` 同构，但单位是「角色」不是「库存」，
+    /// 且 unavailable 必须写「数据源未初始化」：用户要区分的是三件不同的事——
+    /// 通道不存在（写端没建链）≠ 通道在但还没数据 ≠ 写端确认队伍为空。
+    var emptyPartyLabel: String {
+        switch self {
+        case .unavailable: "数据源未初始化"
+        case .waiting: "正在连接 · 数据源初始化中"
+        case .ready: "暂无角色数据"
+        case .stale: "数据已过期 · 快照为空"
+        case .dataStale: "已连接 · 数据未更新"
+        case .gone: "核心未加载"
+        case .incompatible: "版本不兼容"
+        case .invalidFrame: "数据暂不可用"
+        case .initFailed: "数据源初始化失败"
         }
     }
 }

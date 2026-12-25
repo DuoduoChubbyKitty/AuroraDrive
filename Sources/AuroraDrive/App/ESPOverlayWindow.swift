@@ -45,6 +45,7 @@
 
 import SwiftUI
 import AppKit
+import AuroraNextUI
 
 // ============================================================================
 // MARK: - 坐标几何
@@ -92,9 +93,7 @@ enum ESPOverlayGeometry {
 ///
 /// 【性能关键：为什么不把 entities 塞进 DriveState】
 /// `DriveState` 是 `@Observable` 的巨型状态对象，任何字段变化都会让**整个
-/// 主窗口的视图树**重新求值。ESP 是 30Hz 变化的数据 —— 放进 DriveState 等于
-/// 每秒 30 次重算整个 SwiftUI 界面（项目里已经反复踩过这个坑：「先比后写」
-/// 的注释到处都是）。
+/// 主窗口的视图树**重新求值。ESP 更新不应触发主窗口重算。
 /// 这里用一个**独立的小 @Observable 对象**，只有它自己的 `revision` 变化，
 /// 而唯一读它的视图是浮层里那个 Canvas —— 重绘范围被限制在浮层内。
 @MainActor
@@ -104,12 +103,12 @@ final class ESPOverlayModel {
     /// 当前要画的实体（归一化坐标）。
     ///
     /// 【为什么用 revision 而不是直接观察 entities】
-    /// `entities` 是数组，30Hz 赋新值会让 SwiftUI 每帧比较整个数组。
+    /// `entities` 是数组，频繁赋新值会让 SwiftUI 每帧比较整个数组。
     /// 用 `revision: UInt64` 单调递增做「有变化」的信号，Canvas 只依赖
     /// revision，成本是 O(1) 的整数比较；数组本身是普通存储属性，
     /// 绘制时直接读（同一次主线程 tick 内不会变）。
     private(set) var revision: UInt64 = 0
-    private(set) var entities: [EspEntity] = []
+    @ObservationIgnored private(set) var entities: [EspEntity] = []
 
     /// 通道健康状态（用于诊断显示，不影响绘制）
     private(set) var channelState: String = "未连接"
@@ -150,8 +149,14 @@ struct ESPOverlayCanvas: View {
     var model: ESPOverlayModel
 
     var body: some View {
-        // revision 在这里被读取 → SwiftUI 建立依赖 → 值变化时只重绘本 Canvas
-        let _ = model.revision
+        // revision 在这里被读取 → SwiftUI 建立观察依赖，值变化时 body 会重算。
+        //
+        // ⚠️【为什么还必须把它带进 .id】SwiftUI 比较重新产出的视图值时，不看
+        //    Canvas 绘制闭包的内容：body 重算后新建的 Canvas 与上一帧被判相等，
+        //    重绘被跳过、闭包一次都不再调用（合成数据实测：body 每次重算 1 次，
+        //    draw 闭包 0 次，面板永远停在第一帧的框）。把 revision 作为视图身份
+        //    附带进去，身份值一变 SwiftUI 才会重建并重绘该画布。
+        let revision = model.revision
         Canvas { context, size in
             // 每次重绘时取**快照**：绘制过程中数据被替换也不会画出一半新一半旧
             let entities = model.entities
@@ -161,6 +166,7 @@ struct ESPOverlayCanvas: View {
         }
         // 双保险：即使窗口 ignoresMouseEvents 因某种原因失效，视图也不能吃事件
         .allowsHitTesting(false)
+        .id(revision)
     }
 
     /// 画一个框 + 它的标签。
@@ -196,6 +202,17 @@ struct ESPOverlayCanvas: View {
 // MARK: - 浮层窗口
 // ============================================================================
 
+/// A toggle must not reset this clock: repeated off/on events still share one read budget.
+struct ESPRefreshGate {
+    private var last = -Double.infinity
+
+    mutating func admit(now: Double) -> Bool {
+        guard now - last >= 1 / AuroraFlags.espRefreshHz else { return false }
+        last = now
+        return true
+    }
+}
+
 /// ESP 浮层窗口管理器（生命周期、窗口层级、数据拉取）。
 ///
 /// 与 `GameHUDWindow` 并列存在、互不干扰：
@@ -204,15 +221,101 @@ struct ESPOverlayCanvas: View {
 @MainActor
 final class ESPOverlayWindow {
 
+    static let shared = ESPOverlayWindow()
+
     private var window: NSWindow?
     private let model = ESPOverlayModel()
     private let reader = EspChannelReader()
-    private var lastRefresh: Double = 0
+    private var refreshGate = ESPRefreshGate()
+    /// [esp-refresh-diag] 临时诊断打点（根因定位后整段删除）。
+    /// 为什么 print 到 stdout 而不用 espLog：espLog 受 AURORA_ESP_DIAG 门控且
+    /// 只进内存环形缓冲，部署环境不保证开；这里要求 run log 一定拿得到。
+    private var diagEntryAt: Double = 0
+    private var diagFrameAt: Double = 0
+    private var diagGateStreak = 0
     private var lastFrameAt: Double = 0
     private var hasFrame = false
+    /// 【写端数据冻结诊断】新世代（seq 前进）连续携带同一份实体 = 写端在复读
+    /// 同一份快照（esp_tool 的一次性 JSON / 探针快照冻结 / 双写端抢通道）。
+    /// 此时模型「先比后写」跳过重绘是正确行为，但用户看到的就是「框不动」——
+    /// 必须在面板日志里显式区分「渲染层坏」与「写端数据冻结」，否则会像
+    /// 2026-12-23 那样被误判成渲染层问题（E 组自检已证明渲染链路正常）。
+    private var lastPayloadSeq: UInt64 = 0
+    private var lastPayload: [EspEntity] = []
+    private var frozenPayloadSince: Double = 0
+    private var frozenPayloadLogged = false
+    /// 嵌入模式：画布挂在帧率 HUD 的同一个 NSWindow 里（不新建全屏窗）。
+    private var embeddedHost: GameHUDWindow?
+    /// 用户开关（运行时可切，持久化在 UserDefaults）。关 = 完全停止读通道。
+    private let defaults: UserDefaults
+    private var displayEnabled: Bool
+    static let kDisplayEnabledKey = "aurora.esp.displayEnabled"
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        displayEnabled = defaults.object(forKey: Self.kDisplayEnabledKey) as? Bool ?? true
+    }
+    /// ESP 专属日志环形缓冲（面板显示用；主线程写、主线程读，无需锁）。
+    private var logRing: [String] = []
+    private let logRingCapacity = 200
+    /// 最近一帧快照（诊断面板用）。
+    private(set) var lastFrame: EspFrame?
+
+    private func espLog(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        logRing.append("\(stamp.suffix(12)) \(line)")
+        if logRing.count > logRingCapacity { logRing.removeFirst(logRing.count - logRingCapacity) }
+    }
+    /// 面板读取日志的入口（返回拷贝）。
+    var recentLogs: [String] { logRing }
+
+    /// 诊断面板的实时状态快照。
+    func statusSnapshot() -> NXESPStatusSnapshot {
+        let mapped = reader.isOpen
+        let frame = lastFrame
+        let diag = frame == nil ? nil : reader.channelDiagnostics(now: ProcessInfo.processInfo.systemUptime)
+        return NXESPStatusSnapshot(
+            displayEnabled: displayEnabled,
+            channelMapped: mapped,
+            channelName: EspChannelLayout.name,
+            writerPid: diag?.writerPid ?? 0,
+            entityCount: frame?.entities.count,
+            heartbeatAgeSeconds: diag?.heartbeatAge,
+            frameInvalid: frame?.isInvalid ?? false,
+            reflectionReady: frame?.isReflectionReady ?? false,
+            collisionState: frame.map { $0.collisionObservation == nil ? "unknown" : ($0.collisionObservation! ? "hit" : "clear") } ?? "unknown",
+            lastSeq: diag?.seq,
+            refreshHz: AuroraFlags.espRefreshHz,
+            renderPath: displayEnabled
+                ? (isEmbedded ? "HUD 嵌入（同一窗口）" : (window != nil ? "独立全屏浮层" : "未安装"))
+                : "已关闭")
+    }
+
+    /// 运行时开关（由诊断面板/设置注入）。关 = 停读、清画布、收窗；
+    /// 开 = 恢复读、展开。持久化在 UserDefaults（重启后生效）。
+    func setDisplayEnabled(_ on: Bool) {
+        guard displayEnabled != on else { return }
+        displayEnabled = on
+        defaults.set(on, forKey: Self.kDisplayEnabledKey)
+        espLog(on ? "ESP 显示已开启（恢复通道读取）" : "ESP 显示已关闭（停读、清画布、收窗）")
+        if !on {
+            model.clear(state: "已关闭")
+            hasFrame = false
+            lastFrame = nil
+            collisionObservation = nil
+            window?.orderOut(nil)
+            embeddedHost?.setESPExpanded(false)
+            reader.detach()
+        } else {
+            reader.resetBackoff()
+            refresh(now: ProcessInfo.processInfo.systemUptime)
+        }
+    }
 
     /// 浮层是否已安装
-    var isInstalled: Bool { window != nil }
+    var isInstalled: Bool { window != nil || embeddedHost != nil }
+    /// 是否处于「并入帧率 HUD」模式（用户要求的默认形态）。
+    var isEmbedded: Bool { embeddedHost != nil }
     /// 诊断字符串（日志/自检用）
     var debugState: String {
         guard let w = window else { return "未安装 channel=\(reader.debugState)" }
@@ -228,7 +331,7 @@ final class ESPOverlayWindow {
     /// 日志里要能看出是「开关没开 / 引擎进程 / 无 NSApp」哪一种。
     @discardableResult
     func install() -> Bool {
-        if window != nil { return true }
+        if window != nil || embeddedHost != nil { return true }
         // 开关默认关：全屏尺寸窗口不默认创建（见 AuroraFlags.espOverlay 注释）
         guard AuroraFlags.espOverlay else {
             print("[ESP] AURORA_ESP_OVERLAY 未开启（默认关）→ 跳过浮层安装")
@@ -246,10 +349,14 @@ final class ESPOverlayWindow {
         // 窗口铺满主屏。为什么用 CGDisplayBounds 而不是 NSScreen.frame：
         // app 未激活 / 从 shell 启动时 NSScreen.main 会返回异常值（项目已两次踩坑）。
         let display = CGDisplayBounds(CGMainDisplayID())
-        let win = NSWindow(contentRect: display,
-                           styleMask: [.borderless],
+        let win = PassThroughHUDWindow(contentRect: display,
+                           styleMask: [.borderless, .nonactivatingPanel],
                            backing: .buffered,
                            defer: false)
+        // NSPanel 必须：不因 app 失活而隐藏 + 不抢 key（游戏全屏时我们不是前台）
+        win.hidesOnDeactivate = false
+        win.becomesKeyOnlyIfNeeded = true
+        win.isFloatingPanel = true
         // 与 HUD 同款标识：主窗口置前逻辑会跳过所有带 AuroraAux 前缀的窗口
         win.identifier = NSUserInterfaceItemIdentifier("AuroraAuxESP")
         // ⚠️ 红线三条：不透明=false、底色=全透明、不吃鼠标事件
@@ -275,7 +382,7 @@ final class ESPOverlayWindow {
         // 显式设一次 frame：contentRect 传入的分辨率在带刘海/外接屏上偶尔会被
         // 系统按 safe area 缩进，setFrame 到 display bounds 保证坐标系与屏幕一致。
         win.setFrame(display, display: false)
-        win.orderFrontRegardless()
+        if displayEnabled { win.orderFrontRegardless() }
         window = win
 
         print("[ESP] 浮层已安装（screenSaver + fullScreenAuxiliary + clear + no-mouse，"
@@ -283,13 +390,56 @@ final class ESPOverlayWindow {
         return true
     }
 
+    /// 把 ESP 画布并入帧率 HUD 的同一窗口（用户要求：不要再开全屏透明窗）。
+    ///
+    /// 与 `install()` 的区别：
+    ///   · 不创建任何 NSWindow；画布是 `GameHUDWindow` 的子视图。
+    ///   · 无 ESP 数据时 HUD 保持 168×46；只有收到帧才展开到主屏（透明背景）。
+    ///   · 通道断开/过期时自动收回，避免留下常驻透明全屏层。
+    ///
+    /// 输入穿透由 HUD 窗口保证：`ignoresMouseEvents = true`、
+    /// `PassThroughHUDWindow.canBecomeKey = false`，且从不 `makeKey`。
+    @discardableResult
+    func installEmbedded(in hud: GameHUDWindow) -> Bool {
+        if embeddedHost != nil || window != nil { return true }
+        guard AuroraFlags.espInHUD else {
+            print("[ESP] AURORA_ESP_IN_HUD 未开启 → 跳过嵌入式 ESP")
+            return false
+        }
+        guard NSApp != nil else {
+            print("[ESP] 无 NSApplication 上下文（引擎进程）→ 跳过嵌入式 ESP")
+            return false
+        }
+        guard hud.isInstalled else {
+            print("[ESP] 帧率 HUD 未安装 → 跳过嵌入式 ESP")
+            return false
+        }
+        // 与独立全屏浮层（install()）同款 ignoresSafeArea：展开成主屏尺寸时
+        // safe area 会把 Canvas 原点推离 CGDisplayBounds，框整体错位。
+        let canvas = NSHostingView(rootView: ESPOverlayCanvas(model: model)
+            .ignoresSafeArea()
+            .allowsHitTesting(false))
+        canvas.autoresizingMask = [.width, .height]
+        guard hud.attachESPContent(canvas) else {
+            print("[ESP] 挂载到帧率 HUD 失败 → 跳过嵌入式 ESP")
+            return false
+        }
+        embeddedHost = hud
+        print("[ESP] 已并入帧率 HUD 同一窗口（无数据时保持 168×46；有帧时展开并透明画框）")
+        return true
+    }
+
     /// 卸载（关窗 + 解映射通道）
     func uninstall() {
         window?.orderOut(nil)
         window = nil
+        embeddedHost?.detachESPContent()
+        embeddedHost = nil
         reader.detach()
         model.clear(state: "已卸载")
         hasFrame = false
+        lastFrame = nil
+        collisionObservation = nil
     }
 
     /// 最近一次成功读到的碰撞观测（nil = 无可靠观测）。
@@ -311,6 +461,24 @@ final class ESPOverlayWindow {
     /// 主循环 tick 的频率会随模式变化（引擎模式 15Hz / 本地 30Hz），
     /// 用 tick 内的时间闸门比再挂一个 Timer 更简单，也不会与主循环失同步。
     func refresh(now: Double) {
+        // [esp-refresh-diag] 链路①（入口）：证明 tick 确实在调 refresh + 各道门状态。
+        // 一行都打不出来 = tick/调用链死（与读端无关）。
+        if now - diagEntryAt >= 0.5 {
+            diagEntryAt = now
+            let diag = reader.channelDiagnostics(now: now)
+            print("[esp-refresh-diag] call now=\(String(format: "%.2f", now)) disp=\(displayEnabled) "
+                + "inst=\(isInstalled) emb=\(embeddedHost != nil) open=\(reader.isOpen) "
+                + "gateStreak=\(diagGateStreak) rev=\(model.revision) hasFrame=\(hasFrame) "
+                + "seq=\(diag.map { String($0.seq) } ?? "-") "
+                + "hbAge=\(diag.map { String(format: "%.2f", $0.heartbeatAge) } ?? "-")")
+            fflush(stdout)
+        }
+        // 用户开关关闭时零开销早退：setDisplayEnabled(false) 已把 reader
+        // detach、画布清空、窗口收回 —— 这里不做任何读/写/计数。
+        guard displayEnabled else {
+            collisionObservation = nil
+            return
+        }
         // 注意这里**没有** `guard let win = window else { return }`：
         // 窗口没装（开关没开 / 引擎进程）时也要走到下面把 collisionObservation
         // 归零 —— 否则一次读数会永久留在 DriveState 里，让 RL 一直信一个
@@ -319,11 +487,14 @@ final class ESPOverlayWindow {
             collisionObservation = nil
             return
         }
-        let win = window!
         // 限频：按 `AURORA_ESP_REFRESH_HZ` 换算最小间隔
-        let minGap = AuroraFlags.espRefreshHz > 0 ? 1.0 / AuroraFlags.espRefreshHz : 0
-        guard now - lastRefresh >= minGap else { return }
-        lastRefresh = now
+        // [esp-refresh-diag] gateStreak：连续被限频门挡下的次数（15Hz tick /
+        // 10Hz 门下正常波动 0~2；持续增长 = now 时钟或门状态异常）。
+        guard refreshGate.admit(now: now) else {
+            diagGateStreak &+= 1
+            return
+        }
+        diagGateStreak = 0
 
         // 通道重连（写端可能比 UI 晚起来）
         guard reader.attachIfNeeded(now: now) else {
@@ -331,15 +502,27 @@ final class ESPOverlayWindow {
             if hasFrame {
                 model.clear(state: "通道断开")
                 hasFrame = false
+                espLog("通道断开（attach 失败）→ 清空画布、收回窗口")
             }
+            lastFrame = nil
+            embeddedHost?.setESPExpanded(false)
             collisionObservation = nil
             return
         }
-
         guard let frame = reader.readFrame(now: now) else {
+            // [esp-refresh-diag] 链路③（读帧失败）：具体原因由 EspChannelReader
+            // 内的 readFrame=nil reason=... 打点给出。
+            if now - diagFrameAt >= 0.5 {
+                diagFrameAt = now
+                print("[esp-refresh-diag] frame=nil open=\(reader.isOpen) hasFrame=\(hasFrame) rev=\(model.revision)")
+                fflush(stdout)
+            }
             if !reader.isOpen {
                 if hasFrame { model.clear(state: "通道断开") }
                 hasFrame = false
+                lastFrame = nil
+                espLog("读帧失败：通道已断开")
+                embeddedHost?.setESPExpanded(false)
                 collisionObservation = nil
                 return
             }
@@ -348,26 +531,95 @@ final class ESPOverlayWindow {
             if hasFrame, now - lastFrameAt > AuroraFlags.espStaleSeconds {
                 model.clear(state: "数据过期")
                 hasFrame = false
+                lastFrame = nil
+                espLog("数据过期（\(AuroraFlags.espStaleSeconds)s 无新帧）→ 清空")
+                embeddedHost?.setESPExpanded(false)
             }
             // 读失败时观测必须作废：留着上一帧的 hit 会让同一帧被重复罚分
             if !hasFrame { collisionObservation = nil }
             return
         }
 
+        // 数据冻结：写端心跳线程还活着，但同一世代超过 staleAfter 没有新帧
+        // （相机失败 continue / 空扫描 return 0 / 后端预算暂停都会让发布停
+        // 而心跳继续刷）。此时实体是旧位置的「尸体」，继续喂给 Canvas 就是
+        // 「框出现一次后冻死在初始位置」的回归 —— 按数据过期同路清空；
+        // 写端恢复发布后新世代自然解除冻结并重画。
+        if frame.generationStale {
+            // [esp-refresh-diag] 世代冻结路径（触发即清屏 —— 与「框冻住」症状相斥，
+            // 打点用于确认它没在触发）。
+            if now - diagFrameAt >= 0.5 {
+                diagFrameAt = now
+                print("[esp-refresh-diag] genStale=true → clear（hasFrame=\(hasFrame)）")
+                fflush(stdout)
+            }
+            if hasFrame {
+                model.clear(state: "数据冻结")
+                hasFrame = false
+                lastFrame = nil
+                espLog("数据冻结（\(NXChannelTiming.staleAfter)s 无新世代，心跳仍新鲜）→ 清空画布")
+                embeddedHost?.setESPExpanded(false)
+            }
+            // 冻结帧的碰撞观测同样作废：它与「读失败」一样是在复用旧数据
+            collisionObservation = nil
+            return
+        }
+
         lastFrameAt = now
         hasFrame = true
+        lastFrame = frame
         let connection = frame.isReflectionReady ? "反射就绪" : "已连接(反射未就绪)"
+        let diagRevBefore = model.revision
         model.update(entities: frame.entities, state: frame.heartbeatStale ? "数据过期" : connection)
+        // [esp-refresh-diag] 链路②（读帧成功）：帧内容 + 先比后写前后的 revision。
+        // seq 前进而 first 不动 = 写端复读；first 动而 rev 不动 = 先比后写误判；
+        // first 动且 rev 动但屏幕不动 = 渲染侧（canvas/宿主窗）问题。
+        if now - diagFrameAt >= 0.5 {
+            diagFrameAt = now
+            let first = frame.entities.first
+                .map { String(format: "(%.4f,%.4f,%.4f,%.4f)", $0.x, $0.y, $0.width, $0.height) } ?? "-"
+            let seq = reader.channelDiagnostics(now: now).map { String($0.seq) } ?? "-"
+            print("[esp-refresh-diag] frame seq=\(seq) ents=\(frame.entities.count) first=\(first) "
+                + "genStale=\(frame.generationStale) hbStale=\(frame.heartbeatStale) "
+                + "rev=\(diagRevBefore)→\(model.revision)")
+            fflush(stdout)
+        }
+        // 写端数据冻结诊断：只在新世代（seq 前进）判定。同一份非空实体连续
+        // 出现超过 2s（写端 5Hz 周期的 10 倍）→ 写端在复读同一份快照。只记
+        // 一次，避免每拍刷屏；payload 一变立即解除。
+        if let diag = reader.channelDiagnostics(now: now), diag.seq != lastPayloadSeq {
+            if !frame.entities.isEmpty, frame.entities == lastPayload {
+                if frozenPayloadSince == 0 {
+                    frozenPayloadSince = now
+                } else if !frozenPayloadLogged, now - frozenPayloadSince > 2.0 {
+                    espLog("数据冻结：seq 前进但实体内容 \(String(format: "%.1f", now - frozenPayloadSince))s 未变（写端在复读同一份快照；渲染链路正常，问题在写端）")
+                    frozenPayloadLogged = true
+                }
+            } else {
+                frozenPayloadSince = 0
+                frozenPayloadLogged = false
+            }
+            lastPayloadSeq = diag.seq
+            lastPayload = frame.entities
+        }
         // 碰撞三态直接透传给 RL；unknown 会变成 nil 让 RL 回落到速度骤降推断
         collisionObservation = frame.collisionObservation
 
-        // 窗口几何漂移校正（分辨率变化 / 显示器热插拔 / 全屏切换后）
-        // 为什么每帧都查：`frame` 比较是 O(1)，而漏检的后果是「框整体偏半屏」，
-        // 那种错误用户只会描述成"框位置全错了"，排查成本极高。
-        let display = CGDisplayBounds(CGMainDisplayID())
-        if win.frame != display { win.setFrame(display, display: false) }
+        if let embeddedHost {
+            // 嵌入模式：只有确实有框要画时才展开 HUD，避免常驻透明全屏层。
+            embeddedHost.setESPExpanded(!frame.entities.isEmpty)
+            // 展开态下显示器分辨率/热插拔变化时重新贴边（框不能整体偏半屏）。
+            embeddedHost.syncExpandedFrameIfNeeded()
+        } else if let win = window {
+            // 独立全屏窗模式（AURORA_ESP_OVERLAY=1 且 AURORA_ESP_IN_HUD=0）：
+            // 窗口几何漂移校正（分辨率变化 / 显示器热插拔 / 全屏切换后）。
+            // 为什么每帧都查：`frame` 比较是 O(1)，而漏检的后果是「框整体偏半屏」，
+            // 那种错误用户只会描述成"框位置全错了"，排查成本极高。
+            let display = CGDisplayBounds(CGMainDisplayID())
+            if win.frame != display { win.setFrame(display, display: false) }
 
-        // 窗口被系统移出（Space 切换 / 被其他 app 强占层级）时补回
-        if !win.isVisible { win.orderFrontRegardless() }
+            // 窗口被系统移出（Space 切换 / 被其他 app 强占层级）时补回
+            if !win.isVisible { win.orderFrontRegardless() }
+        }
     }
 }

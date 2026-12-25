@@ -66,7 +66,6 @@ struct WriterState final {
     std::uint64_t seq{0};
     bool reflection_ready{false};
     std::uint32_t last_collision{0};
-
     const AnomalyNteEntitiesServiceV1* entities{nullptr};
     const AnomalyUe5AhudServiceV1* ahud{nullptr};
     AnomalyGenerationHandleV1 ahud_subscription{};

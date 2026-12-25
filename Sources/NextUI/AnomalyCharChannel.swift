@@ -37,6 +37,12 @@ enum NXCharProto {
     static let flagEmpty: UInt32 = 0x10
     static let errorWriterGone: UInt32 = 6
 
+    // 契约 char_channel.hpp：ACHR_OFF_STATUS_TEXT / status_text[256]。
+    // 写端建链时写 "starting"，失败诊断（Load 失败 / 前置服务不可用）走
+    // PublishNotReady 的原文。error_code 恒为 NOT_READY，两者同码。
+    static let statusTextOffset = 128
+    static let statusTextLength = 256
+
     static let recordFlagIdentityComplete: UInt32 = 0x01
     static let recordFlagNameEmpty: UInt32 = 0x02
     static let recordFlagNameTruncated: UInt32 = 0x04
@@ -136,12 +142,13 @@ public struct NXCharRecord: Identifiable {
 }
 
 public struct NXCharSnapshot {
+    let revision: NXTableRevision
     public let records: [NXCharRecord]
     public let state: NXChannelState
     public let count: Int
     public let dropped: Int
     public let nameErrors: Int
-    public let generation: UInt64
+    public var generation: UInt64 { revision.generation }
     public let heartbeatAge: Double
     public let dataAge: Double
     public let errorCode: UInt32
@@ -184,6 +191,10 @@ struct NXCharReadTracker {
 public enum NXCharReader {
 
     public static func read() -> NXCharReadOutcome {
+        read(reusing: [], revision: nil)
+    }
+
+    static func read(reusing cached: [NXCharRecord], revision previous: NXTableRevision?) -> NXCharReadOutcome {
         guard let base = NXShm.map(name: NXCharProto.name, minSize: NXCharProto.totalSize) else {
             return .drop(.unavailable)
         }
@@ -210,6 +221,7 @@ public enum NXCharReader {
 
         let seqBefore = nxU64(base, 32)
         guard seqBefore % 2 == 0 else { return .drop(.invalidFrame) }
+        OSMemoryBarrier()
 
         let flags = nxU32(base, 20)
         let count = Int(nxU32(base, 24))
@@ -226,7 +238,19 @@ public enum NXCharReader {
         if flags & NXCharProto.flagInvalid != 0 { return .drop(.invalidFrame) }
 
         guard flags & NXCharProto.flagReady != 0 || flags & NXCharProto.flagEmpty != 0 else {
-            return .drop(.waiting)
+            // 未就绪分两种：写端刚建链还在初始化（status_text == "starting"），
+            // 或写端发布了明确的失败诊断（如 Profile 符号解析失败）。
+            // 二者 error_code 同为 NOT_READY，只有 status_text 能区分——
+            // 把失败诊断折叠成 .waiting 会让「初始化失败」永远显示成「正在连接」。
+            let raw = UnsafeRawBufferPointer(start: base.advanced(by: NXCharProto.statusTextOffset),
+                                             count: NXCharProto.statusTextLength)
+            let status = String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+            // 读完诊断后复核 seq：撕裂帧的文本不可信，按坏帧丢弃。
+            OSMemoryBarrier()
+            guard nxU64(base, 32) == seqBefore else { return .drop(.invalidFrame) }
+            return status.isEmpty || status == "starting"
+                ? .drop(.waiting)
+                : .drop(.initFailed(status))
         }
 
         let dataAge = NXClock.now - builtAt
@@ -239,6 +263,27 @@ public enum NXCharReader {
             return .drop(.invalidFrame)
         }
 
+        let revision = NXTableRevision(writerPID: writerPID, seq: seqBefore, generation: generation,
+                                       builtAt: builtAt, count: count)
+        let records = revision == previous ? cached : decodeRecords(base, count: count)
+        OSMemoryBarrier()
+        guard nxU64(base, 32) == seqBefore else { return .drop(.invalidFrame) }
+
+        return .frame(NXCharSnapshot(
+            revision: revision,
+            records: records,
+            state: age > NXChannelTiming.staleAfter ? .stale(age: age) : .ready,
+            count: count,
+            dropped: dropped,
+            nameErrors: nameErrors,
+            heartbeatAge: age,
+            dataAge: max(0, dataAge),
+            errorCode: errorCode,
+            truncated: flags & NXCharProto.flagTruncated != 0
+        ))
+    }
+
+    private static func decodeRecords(_ base: UnsafeRawPointer, count: Int) -> [NXCharRecord] {
         var records: [NXCharRecord] = []
         records.reserveCapacity(count)
 
@@ -287,22 +332,6 @@ public enum NXCharReader {
             ))
         }
 
-        let seqAfter = nxU64(base, 32)
-        guard seqAfter == seqBefore else { return .drop(.invalidFrame) }
-
-        // 状态判定：**只由心跳决定**。built_at 只反映内容变过没有，
-        // 写端 dirty-check 在队伍不变时不刷新它，拿它当故障阈值必然误报。
-        return .frame(NXCharSnapshot(
-            records: records,
-            state: age > NXChannelTiming.staleAfter ? .stale(age: age) : .ready,
-            count: count,
-            dropped: dropped,
-            nameErrors: nameErrors,
-            generation: generation,
-            heartbeatAge: age,
-            dataAge: max(0, dataAge),
-            errorCode: errorCode,
-            truncated: flags & NXCharProto.flagTruncated != 0
-        ))
+        return records
     }
 }

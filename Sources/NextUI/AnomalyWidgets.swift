@@ -25,6 +25,7 @@ struct NXChannelBadge: View {
             case .gone: (NXColor.danger, "xmark.circle")
             case .incompatible: (NXColor.danger, "exclamationmark.triangle")
             case .invalidFrame: (NXColor.amber, "arrow.clockwise")
+            case .initFailed: (NXColor.danger, "exclamationmark.triangle")
             }
         }()
         HStack(spacing: 5) {

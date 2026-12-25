@@ -23,10 +23,61 @@
 import XCTest
 import Foundation
 @testable import AuroraDrive
-import AuroraNextUI
+@testable import AuroraNextUI
+import SwiftUI
 
 @MainActor
 final class NextUIBridgeTests: XCTestCase {
+
+    func testESPPanelTogglePersistsWithoutWaitingForPoll() throws {
+        let suite = "AuroraDrive.ESPTest.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let overlay = ESPOverlayWindow(defaults: defaults)
+        let hooks = NXPanelHooks.shared
+        let oldRead = hooks.espStatusSnapshot
+        let oldWrite = hooks.setESPDisplayEnabled
+        defer {
+            hooks.espStatusSnapshot = oldRead
+            hooks.setESPDisplayEnabled = oldWrite
+        }
+        hooks.espStatusSnapshot = { overlay.statusSnapshot() }
+        hooks.setESPDisplayEnabled = { overlay.setDisplayEnabled($0) }
+        var snapshot: NXESPStatusSnapshot?
+        let toggle = hooks.espToggleBinding(snapshot: Binding(get: { snapshot }, set: { snapshot = $0 }))
+        XCTAssertTrue(toggle.wrappedValue, "The first render must not wait for the half-second timer")
+        for enabled in [false, true, false, true] {
+            toggle.wrappedValue = enabled
+            XCTAssertEqual(toggle.wrappedValue, enabled)
+            XCTAssertEqual(snapshot?.displayEnabled, enabled)
+            XCTAssertEqual(defaults.object(forKey: "aurora.esp.displayEnabled") as? Bool, enabled)
+            let freshDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            XCTAssertEqual(ESPOverlayWindow(defaults: freshDefaults).statusSnapshot().displayEnabled, enabled)
+            snapshot = hooks.espStatusSnapshot?()
+            XCTAssertEqual(toggle.wrappedValue, enabled, "Polling should not revert the switch")
+            if !enabled {
+                XCTAssertEqual(snapshot?.channelMapped, false)
+                XCTAssertNil(overlay.collisionObservation)
+                XCTAssertEqual(overlay.currentEntityCount, 0)
+            }
+        }
+        XCTAssertFalse(overlay.isInstalled)
+    }
+
+    func testESPReadBudget() {
+        XCTAssertEqual(AuroraFlags.all.first { $0.key == "AURORA_ESP_REFRESH_HZ" }?.defaultValue, "5")
+        XCTAssertGreaterThan(AuroraFlags.espRefreshHz, 0)
+        XCTAssertLessThanOrEqual(AuroraFlags.espRefreshHz, 5)
+        var gate = ESPRefreshGate()
+        let times = (0..<1200).map { Double($0) / 120 }.filter { gate.admit(now: $0) }
+        print("ESP 120Hz input, 10s: \(times.count) polls, configured \(AuroraFlags.espRefreshHz)Hz")
+        XCTAssertEqual(times.first, 0)
+        XCTAssertLessThanOrEqual(times.count, 50)
+        if AuroraFlags.espRefreshHz == 5 { XCTAssertGreaterThanOrEqual(times.count, 48) }
+        for (prev, current) in zip(times, times.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(current - prev, 0.2)
+        }
+    }
 
     // MARK: - 1. 读真实值（不是 Mock）
 

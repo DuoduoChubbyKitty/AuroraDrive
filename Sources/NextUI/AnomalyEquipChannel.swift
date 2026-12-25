@@ -140,12 +140,13 @@ public struct NXEquipItem: Identifiable {
 }
 
 public struct NXEquipSnapshot {
+    let revision: NXTableRevision
     public let items: [NXEquipItem]
     public let state: NXChannelState
     public let count: Int
     public let dropped: Int
     public let attrErrors: Int
-    public let generation: UInt64
+    public var generation: UInt64 { revision.generation }
     public let heartbeatAge: Double
     public let dataAge: Double
     public let errorCode: UInt32
@@ -188,6 +189,10 @@ struct NXEquipReadTracker {
 public enum NXEquipReader {
 
     public static func read() -> NXEquipReadOutcome {
+        read(reusing: [], revision: nil)
+    }
+
+    static func read(reusing cached: [NXEquipItem], revision previous: NXTableRevision?) -> NXEquipReadOutcome {
         guard let base = NXShm.map(name: NXEquipProto.name, minSize: NXEquipProto.totalSize) else {
             return .drop(.unavailable)
         }
@@ -215,6 +220,7 @@ public enum NXEquipReader {
 
         let seqBefore = nxU64(base, 32)
         guard seqBefore % 2 == 0 else { return .drop(.invalidFrame) }
+        OSMemoryBarrier()
 
         let flags = nxU32(base, 20)
         let count = Int(nxU32(base, 24))
@@ -231,7 +237,10 @@ public enum NXEquipReader {
         if errorCode == NXEquipProto.errorWriterGone { return .drop(.gone) }
         if flags & NXEquipProto.flagInvalid != 0 { return .drop(.invalidFrame) }
 
-        // 未就绪：写端还没读到库存
+        // 未就绪：写端还没读到库存（未进场景属正常瞬态；写端约定 NOT_READY
+        // + flags=0 读作「还没就绪」，真出错走 AEQ_ERR_IO → INVALID → 坏帧路径）。
+        // 与角色通道不同：这里 NOT_READY 的 status_text（如 "inventory not
+        // ready"）是正常等待的一部分，不能据此判定初始化失败。
         guard flags & NXEquipProto.flagReady != 0 || flags & NXEquipProto.flagEmpty != 0 else {
             return .drop(.waiting)
         }
@@ -246,7 +255,28 @@ public enum NXEquipReader {
             return .drop(.invalidFrame)
         }
 
-        // ── 解析记录 ──
+        let revision = NXTableRevision(writerPID: writerPID, seq: seqBefore, generation: generation,
+                                       builtAt: builtAt, count: count)
+        let items = revision == previous ? cached : decodeItems(base, count: count)
+        OSMemoryBarrier()
+        guard nxU64(base, 32) == seqBefore else { return .drop(.invalidFrame) }
+
+        // Only the heartbeat determines liveness; builtAt can be old on a healthy channel.
+        return .frame(NXEquipSnapshot(
+            revision: revision,
+            items: items,
+            state: age > NXChannelTiming.staleAfter ? .stale(age: age) : .ready,
+            count: count,
+            dropped: dropped,
+            attrErrors: attrErrors,
+            heartbeatAge: age,
+            dataAge: max(0, dataAge),
+            errorCode: errorCode,
+            truncated: flags & NXEquipProto.flagTruncated != 0
+        ))
+    }
+
+    private static func decodeItems(_ base: UnsafeRawPointer, count: Int) -> [NXEquipItem] {
         var items: [NXEquipItem] = []
         items.reserveCapacity(count)
 
@@ -291,6 +321,7 @@ public enum NXEquipReader {
             func attrs(base offset: Int, count n: Int, limit: Int) -> [NXEquipAttr] {
                 guard n > 0 else { return [] }
                 var out: [NXEquipAttr] = []
+                out.reserveCapacity(min(n, limit))
                 for k in 0..<min(n, limit) {
                     let a = r + offset + k * NXEquipProto.attrStride
                     let attrID = nxU64(base, a + 0)
@@ -342,31 +373,6 @@ public enum NXEquipReader {
             ))
         }
 
-        let seqAfter = nxU64(base, 32)
-        guard seqAfter == seqBefore else { return .drop(.invalidFrame) }
-
-        // 【状态判定口径：心跳与内容更新是两件正交的事，不能互相降级】
-        //   · 心跳（header@40）判「写端活着」——只有超过 NXChannelTiming.staleAfter
-        //     才降 .stale，由下面这个 age 分支负责。
-        //   · built_at（header@72）判「内容变过没有」——写端走 ReadIfDirty
-        //     （Anomaly/plugins/EquipmentManager/plugin.cpp:1600-1607），库存不变时
-        //     只续心跳、**不刷 built_at**。
-        //   所以「心跳新鲜 + built_at 陈旧」= 写端活着且快照就是最新，属于健康态，
-        //   不是故障。旧实现在这里按 dataAge > 2s 降成 .dataStale，导致任何一次
-        //   静置超过 2 秒后 badge 就永久显示「已连接 · 数据未更新」（实测心跳
-        //   0.05–0.28s 时 built_at 已是几分钟前），属于把「没变」误报成「坏了」。
-        //   现只由心跳定状态；dataAge 仍原样带进快照，仅供面板做中性展示。
-        return .frame(NXEquipSnapshot(
-            items: items,
-            state: age > NXChannelTiming.staleAfter ? .stale(age: age) : .ready,
-            count: count,
-            dropped: dropped,
-            attrErrors: attrErrors,
-            generation: generation,
-            heartbeatAge: age,
-            dataAge: max(0, dataAge),
-            errorCode: errorCode,
-            truncated: flags & NXEquipProto.flagTruncated != 0
-        ))
+        return items
     }
 }

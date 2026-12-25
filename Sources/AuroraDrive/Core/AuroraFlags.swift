@@ -458,6 +458,20 @@ enum AuroraFlags {
     /// 关闭时：不创建窗口、不映射 ESP 共享内存，整个 ESP 链路零开销。
     static let espOverlay = bool("AURORA_ESP_OVERLAY", default: false)
 
+    /// ESP 框并入帧率 HUD 的同一窗口（**默认开**）。
+    ///
+    /// 【为什么默认开】用户明确要求「画在帧率浮层同一层，不要另开全屏透明窗」。
+    /// 嵌入式模式复用 `GameHUDWindow` 的 168×46 窗口：没有 ESP 数据时窗口保持
+    /// 小块；只有真正收到帧时才扩到主屏并在透明层上画框。它不新建窗口、
+    /// 不创建第二个 `.screenSaver` 层，因此不再有「整屏透明窗常驻」的风险。
+    ///
+    /// 窗口仍保持 `ignoresMouseEvents = true`、`canBecomeKey = false`，
+    /// 且从不 `makeKey`，鼠标与键盘都穿透给游戏。
+    ///
+    /// 设为 `0` 可关闭；此时若显式打开 `AURORA_ESP_OVERLAY=1`，仍使用原来的
+    /// 独立全屏透明浮层（旧行为，供对照/回退）。
+    static let espInHUD = bool("AURORA_ESP_IN_HUD", default: true)
+
     /// ESP 通道 + 浮层诊断日志（连接、版本失配、丢弃条目原因）。
     static let espDiag = bool("AURORA_ESP_DIAG", default: false)
 
@@ -475,17 +489,15 @@ enum AuroraFlags {
     static let espReadExisting = bool("AURORA_ESP_READ_EXISTING", default: false)
 
     /// ESP 数据新鲜度上限（秒）。超过它就当作「写端已死/游戏已退出」，
-    /// 清空浮层。默认 0.5s —— 30Hz 下约 15 帧没更新才算过期，
+    /// 清空浮层。默认 0.5s —— 10Hz 读取下约五个采样没读到帧才算过期，
     /// 既不会因为一两帧抖动闪掉，也不会让游戏退出后留一堆框在桌面上。
     static let espStaleSeconds = dbl("AURORA_ESP_STALE_S", default: 0.5)
 
-    /// ESP 浮层刷新限频（Hz）。默认 30；`0` = 每次 tick 都刷新。
-    /// 为什么限频：浮层是 `.screenSaver` 层级，WindowServer 每个合成帧都要
-    /// 把它重新叠加一次（HUD 的 ABBA 实测记录在 `AURORA_DISABLE_HUD` 注释里）。
-    /// 30Hz 对「框着移动目标」已经足够顺滑，再快纯属白烧。
+    /// ESP 读端限频（Hz），默认 10 —— 写端 5Hz（200ms 周期）的两倍采样，
+    /// 保证每个 published 世代至少被读到一次。越界（≤0 或 >120）回退 10。
     static let espRefreshHz: Double = {
-        let v = dbl("AURORA_ESP_REFRESH_HZ", default: 30)
-        return (v > 0 && v <= 120) ? v : 30
+        let v = dbl("AURORA_ESP_REFRESH_HZ", default: 10)
+        return (v > 0 && v <= 120) ? v : 10
     }()
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -495,7 +507,7 @@ enum AuroraFlags {
     /// 装备通道诊断日志（连接、版本失配、撕裂重试、心跳判死原因）。
     ///
     /// 为什么单独一个开关而不是复用 `espDiag`：两条通道的写端生命周期不同 ——
-    /// ESP 是 30Hz 常开，装备是低频按需发布。排障装备读不到时若被 ESP 的
+    /// ESP 是 5Hz 常开，装备是低频按需发布。排障装备读不到时若被 ESP 的
     /// 高频日志刷屏，关键信息会被埋掉。
     static let equipDiag = bool("AURORA_EQUIP_DIAG", default: false)
 
@@ -598,9 +610,10 @@ enum AuroraFlags {
         .init(key: "AURORA_CACHE", defaultValue: "1", summary: "缓存层总开关（0=全部直通，ABBA 对比用）", isDiagnostic: true, readBy: "Core/AuroraCache.swift"),
         // J. ESP 浮层 / Anomaly 后端
         .init(key: "AURORA_ESP_OVERLAY", defaultValue: "0", summary: "ESP 浮层总开关（默认关：会创建全屏尺寸透明窗口）", isDiagnostic: false, readBy: "App/ESPOverlayWindow.swift"),
+        .init(key: "AURORA_ESP_IN_HUD", defaultValue: "1", summary: "ESP 框并入帧率 HUD 同一窗口（默认开，不新建全屏窗）", isDiagnostic: false, readBy: "App/ESPOverlayWindow.swift"),
         .init(key: "AURORA_ESP_DIAG", defaultValue: "0", summary: "ESP 通道诊断日志（连接/版本失配/丢弃条目）", isDiagnostic: true, readBy: "Core/EspIpc.swift"),
         .init(key: "AURORA_ESP_STALE_S", defaultValue: "0.5", summary: "ESP 数据新鲜度上限（秒），超过清空浮层", isDiagnostic: false, readBy: "App/ESPOverlayWindow.swift"),
-        .init(key: "AURORA_ESP_REFRESH_HZ", defaultValue: "30", summary: "ESP 浮层刷新限频 Hz（0=每 tick 刷）", isDiagnostic: true, readBy: "App/ESPOverlayWindow.swift"),
+        .init(key: "AURORA_ESP_REFRESH_HZ", defaultValue: "10", summary: "ESP 读取限频 Hz（大于 0 且不超过 120，其余回退 10）", isDiagnostic: true, readBy: "App/ESPOverlayWindow.swift"),
         // K. 装备库存通道
         .init(key: "AURORA_EQUIP_DIAG", defaultValue: "0", summary: "装备通道诊断日志（连接/版本失配/撕裂/心跳判死）", isDiagnostic: true, readBy: "Core/EquipIpc.swift"),
         // L. 主壳切换（2026-12-03 新增）

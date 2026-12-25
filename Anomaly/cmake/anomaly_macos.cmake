@@ -647,18 +647,8 @@ anomaly_add_macos_plugin(anomaly_builtin_nte_position
     MANIFEST plugins/NtePosition/manifest.json
     PACKAGE_NAME NtePosition)
 # SkinChanger 是这批里唯一多实现文件的包（与根构建图的 6 个源文件一致）。
-#
-# 【暂不参与默认构建】它当前编译不过，原因在源码而不在构建图：5 个 .cpp 无条件
-# `#include <Windows.h>`，而且其中 4 个用了 MSVC 专有的 SEH（`__try` /
-# `__except(EXCEPTION_EXECUTE_HANDLER)`）与 `__fastcall`，另有一批
-# `std::atomic<std::shared_ptr<T>>`（libc++ 未提供该特化）。clang 在 arm64 macOS 上
-# 直接报 `use of undeclared identifier '__try'`——把 Windows.h 换成仓库的
-# win32_compat.hpp 之后仍然在这里失败，所以不是补一个 include 能解决的，属于要单独
-# 一批修的源码可移植性问题。
-#
-# 为什么不直接删掉注册：target 保留在构建图里，失败原因可随时用
-# `--target anomaly_builtin_skin_changer` 复现；而默认 `cmake --build --preset
-# macos-arm64` 是所有人共用的命令，不能因为一个已知待修的插件而整体变红。
+# Windows 专有头、SEH 与原子共享指针的可移植封装在 plugins/SkinChanger/portability.hpp，
+# 输出走 helper 的默认包目录，与其他内建插件一致。
 anomaly_add_macos_plugin(anomaly_builtin_skin_changer
     SOURCES
         plugins/SkinChanger/plugin.cpp
@@ -669,13 +659,6 @@ anomaly_add_macos_plugin(anomaly_builtin_skin_changer
         plugins/SkinChanger/hud_theme.cpp
     MANIFEST plugins/SkinChanger/manifest.json
     PACKAGE_NAME SkinChanger)
-set_target_properties(anomaly_builtin_skin_changer PROPERTIES
-    EXCLUDE_FROM_ALL TRUE
-    # CMake 在 generate 阶段就会创建 target 的输出目录。如果它指向宿主扫描的
-    # bin/Anomaly/plugins，构建图里就会多出一个"空包目录"，被 DiscoverPluginCatalog
-    # 扫到后记成 manifest-read 错误，污染插件列表。因此这个待修 target 的输出留在
-    # 不被扫描的路径下，修好后连同 EXCLUDE_FROM_ALL 一起移除即可。
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins-unbuilt/SkinChanger")
 anomaly_add_macos_plugin(anomaly_builtin_teleport_landmarks_probe TEST_PLUGIN
     SOURCES plugins/TeleportLandmarksProbe/plugin.cpp
     MANIFEST plugins/TeleportLandmarksProbe/manifest.json

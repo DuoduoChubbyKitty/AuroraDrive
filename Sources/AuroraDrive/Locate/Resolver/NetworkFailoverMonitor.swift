@@ -76,12 +76,19 @@ struct NetworkFailoverMonitor {
         self.ticksToRecover = max(1, ticksToRecover)
     }
 
+    mutating func reset() {
+        failStreak = 0
+        okStreak = 0
+        isFallbackActive = false
+    }
+
     mutating func step(_ input: TickInput) -> Action {
-        if input.isDriving && input.framesAdvanced && input.gameRunning && !input.networkHealthy {
+        // During fallback the displayed mode is visual/no_data, not a network health signal.
+        if !isFallbackActive && input.isDriving && input.framesAdvanced && input.gameRunning && !input.networkHealthy {
             // 故障累积：任一条件不成立（没在开/画面停了/游戏没开/网络活着）都清零。
             failStreak += 1
             okStreak = 0
-            if !isFallbackActive && failStreak >= ticksToEngage {
+            if failStreak >= ticksToEngage {
                 isFallbackActive = true
                 failStreak = 0
                 return .engage
@@ -91,7 +98,7 @@ struct NetworkFailoverMonitor {
         failStreak = 0
         // 兜底期间的恢复检测（未兜底时 okStreak 保持 0，无副作用）。
         if isFallbackActive {
-            if input.captureHasTraffic && input.poseLive {
+            if input.gameRunning && input.captureHasTraffic && input.poseLive {
                 okStreak += 1
                 if okStreak >= ticksToRecover {
                     isFallbackActive = false
@@ -226,8 +233,8 @@ enum GameProcessProbe {
     /// 【开销】实测全量枚举 + 逐 pid 取路径约 1ms（约 500 个进程）。
     ///   本函数**不应**被 10Hz 定时器直接调用 —— 调用方必须缓存（见
     ///   `GameProcessSnapshot`），这正是原实现注释里担心的「把 UI 进程烧起来」。
-    /// - Returns: true 在跑 / false 不在跑 / nil 无法判断。
-    static func anyGameProcessRunning() -> Bool? {
+    /// - Returns: PID 在跑 / 0 不在跑 / nil 无法判断。
+    static func gamePID() -> pid_t? {
         let capacity = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard capacity > 0 else { return nil }
         let capacityCount = Int(capacity) / MemoryLayout<pid_t>.size
@@ -245,7 +252,6 @@ enum GameProcessProbe {
         // PROC_PIDPATHINFO_MAXSIZE 是 C 宏（4*MAXPATHLEN），Swift 里不导出，故用字面量。
         let pathBufferSize = 4 * Int(MAXPATHLEN)
         var pathBuffer = [CChar](repeating: 0, count: pathBufferSize)
-        var found = false
         for index in 0..<count {
             let pid = pids[index]
             // pid 0 是内核占位，负值非法；`proc_pidpath` 对它们只会失败。
@@ -254,11 +260,10 @@ enum GameProcessProbe {
             guard length > 0 else { continue }
             // 大多数进程不属于游戏，先做低成本的字符串比较再判后缀。
             if isGameExecutable(path: String(cString: pathBuffer)) {
-                found = true
-                break
+                return pid
             }
         }
-        return found
+        return 0
     }
 }
 
@@ -279,15 +284,17 @@ final class GameProcessSnapshot: @unchecked Sendable {
 
     private let lock = NSLock()
     /// 最近一次**成功**的结论；nil 表示还没测出来过（或一直枚举失败）。
-    private var lastKnownRunning: Bool?
+    private var lastKnownPID: pid_t?
     private var timer: DispatchSourceTimer?
 
     /// 读取缓存结论。`nil` 表示「无法判断」（从未测到 / 枚举持续失败）。
-    var gameRunning: Bool? {
+    var gamePID: pid_t? {
         lock.lock()
         defer { lock.unlock() }
-        return lastKnownRunning
+        return lastKnownPID
     }
+
+    var gameRunning: Bool? { gamePID.map { $0 > 0 } }
 
     /// 后台轮询是否已启动（供调用方做幂等启动判断）。
     var isWatching: Bool {
@@ -295,13 +302,6 @@ final class GameProcessSnapshot: @unchecked Sendable {
         defer { lock.unlock() }
         return timer != nil
     }
-
-    /// 主线程读到的「游戏在跑」：无法判断时按**不在跑**处理。
-    ///
-    /// 【为什么错误方向偏保守】门禁的用途是"别在游戏没开时启抓包/别误降级"。
-    ///   不确定时若按"在跑"，就会回到本次要修的误降级；按"没在跑"最多是
-    ///   抓包晚一轮（2 秒内下一次轮询就会纠正）。宁可晚 2 秒，不要误降级。
-    var gameRunningOrOffline: Bool { gameRunning ?? false }
 
     /// 立即同步测一次并写入缓存（供启动时先有结论，避免开局 2 秒盲区）。
     ///
@@ -317,16 +317,11 @@ final class GameProcessSnapshot: @unchecked Sendable {
     ///   无条件 start，退出路径上残留的一次 tick 就能把已停止的定时器重新拉起。
     @discardableResult
     func refreshNow() -> Bool? {
-        let measured: Bool?
-        if GameProcessWatcher.shared.snapshot() != nil {
-            measured = true
-        } else {
-            measured = GameProcessProbe.anyGameProcessRunning()
-        }
+        let measured = GameProcessWatcher.shared.snapshot()?.pid ?? GameProcessProbe.gamePID()
         lock.lock()
         // 枚举失败时保留上一次结论：不把「不知道」降级成「没开」。
-        if let measured { lastKnownRunning = measured }
-        let result = lastKnownRunning
+        if let measured { lastKnownPID = measured }
+        let result = lastKnownPID.map { $0 > 0 }
         lock.unlock()
         return result
     }

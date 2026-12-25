@@ -33,6 +33,7 @@
 // ============================================================================
 
 import Foundation
+import Darwin
 import enum AuroraNextUI.NXChannelTiming
 // POSIX shm_open 的固定参数 C 桥（原因见 Sources/ShmBridge/include/shm_bridge.h：
 // @_silgen_name 桥接可变参数函数会让创建出的 shm 权限变成 0o0 → EACCES）。
@@ -294,6 +295,13 @@ struct EspFrame: Equatable, Sendable {
     var readAtUptime: Double
     var heartbeatStale = false
 
+    /// 数据世代已冻结：通道活着（心跳新鲜）但写端超过 staleAfter 没有发布
+    /// 新 seq。Anomaly 写端有独立心跳线程，发布停止（相机失败 continue /
+    /// 空扫描 return 0 / 后端预算暂停）时 heartbeat 照常刷新、seq 不再前进
+    /// —— 读端若只看心跳，会把最后一帧永远当健康帧复用，浮层就冻死在
+    /// 初始位置。消费方见此标记应按「数据过期」降级。
+    var generationStale = false
+
     /// 写端是否明确标记「本帧不可信」
     var isInvalid: Bool { flags & EspChannelFlags.invalid != 0 }
     /// 写端反射是否就绪
@@ -326,6 +334,12 @@ final class EspChannelReader {
 
     private var base: UnsafeMutableRawPointer?
     private var mappedSize = 0
+    private var lastRead: (writerPid: Int, seq: UInt64, heartbeat: Double, frame: EspFrame)?
+    /// 当前数据世代（writerPid+seq）首次被完整解码的时刻。
+    /// 世代年龄超过 staleAfter 即数据冻结（见 `EspFrame.generationStale`）。
+    private var generationFirstSeenAt: Double = 0
+    /// [esp-refresh-diag] 读帧失败原因打点限频时间戳（根因定位后删除）。
+    private var diagNilAt: Double = 0
 
     /// 本读端订阅的通道名。默认**生产名**（产品行为不变）；
     /// 自检里需要读自检专用通道时显式传 `EspChannelLayout.selfTestName`。
@@ -430,9 +444,32 @@ final class EspChannelReader {
     /// 解映射（写端重启 / 应用退出）。
     func detach() {
         if let b = base { munmap(b, mappedSize) }
+        lastRead = nil
+        generationFirstSeenAt = 0
         base = nil
         mappedSize = 0
         isAttached = false
+    }
+
+    /// 重置重连退避（开关重新打开时调用：下一拍立即尝试 attach）。
+    func resetBackoff() {
+        lastOpenAttempt = 0
+        hasAttemptedOpen = false
+    }
+
+    /// 与最后一次稳定读取同代。诊断面板只重算年龄，不另外轮询共享内存。
+    func channelDiagnostics(now: Double) -> (writerPid: Int, seq: UInt64, heartbeatAge: Double)? {
+        guard let lastRead else { return nil }
+        return (lastRead.writerPid, lastRead.seq, max(0, now - lastRead.heartbeat))
+    }
+
+    /// [esp-refresh-diag] 读帧失败原因（限频 0.5s；只进 stdout，理由同
+    /// ESPOverlayWindow 的 diag 注释 —— run log 必须拿得到）。
+    private func diagNil(_ reason: String, now: Double) {
+        guard now - diagNilAt >= 0.5 else { return }
+        diagNilAt = now
+        print("[esp-refresh-diag] readFrame=nil reason=\(reason)")
+        fflush(stdout)
     }
 
     /// 读一份稳定快照。未连接 / 撕裂 / 无效帧时返回 nil（调用方据此降级）。
@@ -441,16 +478,55 @@ final class EspChannelReader {
     func readFrame(now: Double) -> EspFrame? {
         guard let base, isAttached else { return nil }
 
-        let heartbeat = base.load(fromByteOffset: EspChannelLayout.offHeartbeat, as: Double.self)
-        let age = now - heartbeat
-        if NXChannelTiming.isGone(age: age) {
-            detach()
+        // ① 撕裂保护：seq 必须为偶数，且读写前后一致
+        // ② 心跳必须在 seq 稳定窗口**之内**读取：写端先写 heartbeat，最后才
+        //    把 seq 恢复成偶数。若先读心跳再读 seq，可能拿到「上一帧的心跳 +
+        //    这一帧的数据」；把 seq 检查放前面后，读前后 seq 一致同时保证
+        //    heartbeat / flags / collision / 实体都属于同一帧。
+        let seqBefore = base.load(fromByteOffset: EspChannelLayout.offSeq, as: UInt64.self)
+        // ARM64 是弱内存序：读端也需要 acquire 屏障，否则 CPU 可把后面的数据
+        // load 重排到 seq 检查之前。写端已在 seq 奇偶两侧加 release 屏障
+        // （esp_protocol.h ChannelWriter.Publish）。极少成本、每帧一次。
+        OSMemoryBarrier()
+        guard seqBefore & 1 == 0 else {
+            diagNil("seqOdd seq=\(seqBefore)", now: now)
             return nil
         }
 
-        // ① 撕裂保护：seq 必须为偶数，且读写前后一致
-        let seqBefore = base.load(fromByteOffset: EspChannelLayout.offSeq, as: UInt64.self)
-        guard seqBefore & 1 == 0 else { return nil }
+        let heartbeat = base.load(fromByteOffset: EspChannelLayout.offHeartbeat, as: Double.self)
+        let writerPid = Int(base.load(fromByteOffset: EspChannelLayout.offWriterPid, as: UInt32.self))
+        let age = now - heartbeat
+        func stable() -> Bool {
+            OSMemoryBarrier()
+            return base.load(fromByteOffset: EspChannelLayout.offSeq, as: UInt64.self) == seqBefore
+        }
+        if NXChannelTiming.isGone(age: age) {
+            diagNil("gone age=\(String(format: "%.2f", age))", now: now)
+            if stable() { detach() }
+            return nil
+        }
+        let stale = age > NXChannelTiming.staleAfter
+        // 世代年龄：同一 (writerPid, seq) 反复读出 = 数据冻结。写端的独立
+        // 心跳线程可能在发布停止后仍刷新 heartbeat，所以心跳新鲜不能代表
+        // 数据在流动；新世代（含写端重启、重连后首帧）从本拍重新计时。
+        // 阈值复用 staleAfter（0.75s）：为 200ms 发布周期（5Hz 写端）的
+        // 3.75 倍，慢生产者（如 esp_publish 工具 500ms 周期）不会被误杀。
+        let sameGeneration = lastRead.map { $0.seq == seqBefore && $0.writerPid == writerPid } ?? false
+        if !sameGeneration { generationFirstSeenAt = now }
+        let generationStale = now - generationFirstSeenAt > NXChannelTiming.staleAfter
+        // A slow producer can span several polls. Only reuse a fully committed generation.
+        if let lastRead, lastRead.seq == seqBefore, lastRead.writerPid == writerPid,
+           lastRead.heartbeat == heartbeat {
+            guard stable() else {
+                diagNil("tornFast seq=\(seqBefore)", now: now)
+                return nil
+            }
+            var frame = lastRead.frame
+            frame.readAtUptime = now
+            frame.heartbeatStale = stale
+            frame.generationStale = generationStale
+            return frame
+        }
 
         let flags = base.load(fromByteOffset: EspChannelLayout.offFlags, as: UInt32.self)
         let collisionRaw = base.load(fromByteOffset: EspChannelLayout.offCollision, as: UInt32.self)
@@ -459,11 +535,28 @@ final class EspChannelReader {
         // 写端明确说「本帧坐标不可信」→ 返回空实体，让浮层清空。
         // 为什么不是返回 nil：nil 的语义是「没读到/通道不通」，会让浮层保持
         // 上一帧；而这里要的是「读了，但这一帧什么都没有」。
-        guard flags & EspChannelFlags.invalid == 0 else {
-            return EspFrame(entities: [], flags: flags, collision: collision, readAtUptime: now,
-                            heartbeatStale: age > NXChannelTiming.staleAfter)
+        let entities: [EspEntity]
+        if flags & EspChannelFlags.invalid != 0 {
+            entities = []
+        } else {
+            guard let decoded = readEntities(base) else {
+                diagNil("stride/decode nil", now: now)
+                return nil
+            }
+            entities = decoded
         }
+        guard stable() else {
+            diagNil("torn seq=\(seqBefore)", now: now)
+            return nil
+        }
+        let frame = EspFrame(entities: entities, flags: flags, collision: collision,
+                             readAtUptime: now, heartbeatStale: stale,
+                             generationStale: generationStale)
+        lastRead = (writerPid, seqBefore, heartbeat, frame)
+        return frame
+    }
 
+    private func readEntities(_ base: UnsafeMutableRawPointer) -> [EspEntity]? {
         let capacity = Int(base.load(fromByteOffset: EspChannelLayout.offCapacity, as: UInt32.self))
         let count = Int(base.load(fromByteOffset: EspChannelLayout.offCount, as: UInt32.self))
         // 越界防护：写端坏了不能让读端越界读（count 是外部输入）
@@ -498,12 +591,12 @@ final class EspChannelReader {
             let labelBytes = min(labelLen, EspChannelLayout.entLabelMaxBytes)
             var label = ""
             if labelBytes > 0 {
-                // 按 UTF-8 字符边界截断：按字节硬切会把中文切成半个字符
-                var raw = [UInt8](repeating: 0, count: labelBytes)
-                for k in 0..<labelBytes {
-                    raw[k] = base.load(fromByteOffset: o + EspChannelLayout.offEntLabel + k, as: UInt8.self)
+                // 先拷到固定大小的临时缓冲，再验证 UTF-8；避免直接解析写端可改的字节。
+                label = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: EspChannelLayout.entLabelMaxBytes) { buf in
+                    let src = base.advanced(by: o + EspChannelLayout.offEntLabel)
+                    UnsafeMutableRawPointer(buf.baseAddress!).copyMemory(from: src, byteCount: labelBytes)
+                    return Self.truncateUTF8(UnsafeBufferPointer(start: buf.baseAddress, count: labelBytes))
                 }
-                label = Self.truncateUTF8(raw)
             }
 
             entities.append(EspEntity(x: x, y: y, width: w, height: h,
@@ -512,12 +605,7 @@ final class EspChannelReader {
                                       category: cat, label: label))
         }
 
-        let seqAfter = base.load(fromByteOffset: EspChannelLayout.offSeq, as: UInt64.self)
-        // ② 写端在这期间动过 → 本帧作废，下次再读
-        guard seqAfter == seqBefore else { return nil }
-
-        return EspFrame(entities: entities, flags: flags, collision: collision, readAtUptime: now,
-                        heartbeatStale: age > NXChannelTiming.staleAfter)
+        return entities
     }
 
     /// 把可能被截断的 UTF-8 字节序列修成合法字符串。
@@ -525,13 +613,12 @@ final class EspChannelReader {
     /// 为什么需要：写端按 `entLabelMaxBytes` 截断时可能正好切在多字节字符中间。
     /// Swift 的 `String(decoding:as:)` 会把这些坏字节替换成 U+FFFD（�），
     /// 屏幕上就是「一坨问号」。这里从尾部逐字节回退到合法边界再解码。
-    static func truncateUTF8(_ bytes: [UInt8]) -> String {
-        var slice = bytes
+    private static func truncateUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> String {
         // 去掉写端可能带上的 NUL 终止符
-        if let nul = slice.firstIndex(of: 0) { slice = Array(slice[..<nul]) }
+        var slice = bytes.prefix(bytes.firstIndex(of: 0) ?? bytes.count)
         // 最多回退 3 字节（UTF-8 单字符最长 4 字节）
         for _ in 0..<4 {
-            if let s = String(bytes: slice, encoding: .utf8) { return s }
+            if let s = String(validating: slice, as: UTF8.self) { return s }
             guard !slice.isEmpty else { return "" }
             slice.removeLast()
         }
@@ -672,6 +759,15 @@ final class EspChannelWriter {
 
         seq &+= 1   // 变偶：稳定，读端可用
         base.storeBytes(of: seq, toByteOffset: EspChannelLayout.offSeq, as: UInt64.self)
+    }
+
+    /// 只刷心跳、不动 seq —— 模拟真实写端的独立心跳线程（Anomaly 侧
+    /// esp_writer 的 HeartbeatLoop 按 esp_channel.h 契约每 100ms 无条件
+    /// 刷新 heartbeat，数据世代由 `publish` 推进）。自检用它构造
+    /// 「发布停止但通道活着」的数据冻结场景。
+    func refreshHeartbeat(_ heartbeat: Double) {
+        guard let base else { return }
+        base.storeBytes(of: heartbeat, toByteOffset: EspChannelLayout.offHeartbeat, as: Double.self)
     }
 
     /// 把标签编码成「不超过 entLabelMaxBytes 的合法 UTF-8 字节序列」。

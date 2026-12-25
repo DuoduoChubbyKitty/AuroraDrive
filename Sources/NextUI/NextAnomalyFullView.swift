@@ -124,10 +124,11 @@ public struct NXAnomalyFullView: View {
 
             Spacer(minLength: 12)
 
-            // 两条通道的实时状态常驻顶栏：进页第一眼就知道数据是不是活的，
+            // 三条通道的实时状态常驻顶栏：进页第一眼就知道数据是不是活的，
             // 不必翻到某张卡里才看到「等待后端通道」。
             NXChannelBadge(state: model.anomaly.uiState)
             NXChannelBadge(state: model.anomaly.equipState)
+            NXChannelBadge(state: model.anomaly.charState)
 
             Button(action: onClose) {
                 HStack(spacing: 5) {
@@ -234,6 +235,8 @@ public struct NXAnomalyFullView: View {
                 uiDataAgeRow
                 channelRow("装备库存", state: model.anomaly.equipState)
                 NXKVRow("装备条数", "\(model.anomaly.equipItems.count)")
+                channelRow("上阵角色", state: model.anomaly.charState)
+                NXKVRow("角色数", "\(model.anomaly.charRecords.count)")
                 if model.anomaly.equipTruncated {
                     NXKVRow("截断", "部分条目未显示", valueColor: NXColor.amber)
                 }

@@ -124,12 +124,9 @@ void RunPlatform(
 
     auto plugin_mutex = std::make_shared<std::mutex>();
     if (adapter != nullptr) {
-        // 采样开销上报：OnGameTick 内部的刷新跑在 SetTickCallback 之外，原先不在
-        // BackendWorkBudget 的采样窗口里，熔断看不到它。这里把它接进来，使 500 µs
-        // 的单次上限能对真实的游戏主线程开销生效。
+        // Adapter sampling happens outside the timed plugin callback. Include it
+        // in the shared one-second budget without applying the callback limit twice.
         adapter->SetTickCostObserver([work_budget](std::chrono::microseconds cost) {
-            // 采样已经在游戏主线程上花掉了这段时间，这里只把它记进预算，
-            // 让 500 µs 的单次上限与每秒上限能覆盖这条路径。
             work_budget->ChargeMeasured(cost);
         });
         adapter->SetWorkSuppressedQuery([work_budget] {
@@ -216,8 +213,9 @@ void RunPlatform(
         }
     };
 
-    // Apply the budget at the end of the work that incurred it, before sleeping.
-    bool optional_stopped = false;
+    // Draw, adapter sampling and the publisher observe the same temporary pause.
+    // Keep channel ownership and lifecycle callbacks alive until actual shutdown.
+    bool pause_reported = false;
     std::mutex wait_mutex;
     std::condition_variable_any wake;
     std::unique_lock wait_lock(wait_mutex);
@@ -225,15 +223,13 @@ void RunPlatform(
     while (!stop_token.stop_requested()) {
         pump_callbacks();
         const auto reason = work_budget->Exceeded();
-        if (!optional_stopped && reason != anomaly::macos::BackendWorkBudget::Reason::None) {
-            optional_stopped = true;
-            anomaly::headless_ui::Stop();
-            StopMemoryProbeRuntime();
+        if (!pause_reported && reason != anomaly::macos::BackendWorkBudget::Reason::None) {
+            pause_reported = true;
             AppendBackendLog(diagnostics,
                 reason == anomaly::macos::BackendWorkBudget::Reason::Cpu
-                    ? "CPU budget exceeded; stopped ESP and headless UI export"
-                    : "game callback exceeded 0.5 ms; stopped ESP and headless UI export",
-                anomaly::LogLevel::Error);
+                    ? "CPU budget exceeded; pausing optional work until the next second"
+                    : "game callback exceeded 0.5 ms; pausing optional work until the next second",
+                anomaly::LogLevel::Warning);
         }
         next_tick += kBackendTickInterval *
             (1 + (std::chrono::steady_clock::now() - next_tick) / kBackendTickInterval);
@@ -247,7 +243,7 @@ void RunPlatform(
     // 绘制泵的真实运行证据：本进程生命周期内 Draw 被调用过多少次。0 说明主循环
     // 一次都没转（停止信号在启动前就到达），非 0 说明泵按 16ms 节拍持续工作。
     AppendBackendLog(diagnostics, "draw frames pumped=" + std::to_string(draw_frames));
-    if (!optional_stopped) anomaly::headless_ui::Stop();
+    anomaly::headless_ui::Stop();
     StopMemoryProbeRuntime();
     if (adapter != nullptr) static_cast<void>(adapter->ClearTickCallback());
     AppendBackendLog(diagnostics, "unloading plugins");

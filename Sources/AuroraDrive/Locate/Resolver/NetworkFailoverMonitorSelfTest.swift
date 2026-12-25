@@ -90,6 +90,22 @@ func runNetworkFailoverSelfTest() -> Int32 {
     check("有流量但 pose 陈旧 → 不切回",
           feed(&m8, n: 10, healthy: true, traffic: true, live: false), .none)
 
+    // 接管期间 mode 是 visual 或停留在 no_data，只有抓包器知道网络已经恢复。
+    check("视觉接管时，网络恢复未满阈值不切回",
+          feed(&m8, n: 1, traffic: true, live: true), .none)
+    check("视觉接管时，连续有效网络样本可切回",
+          feed(&m8, n: 1, traffic: true, live: true), .recover)
+    var offline = NetworkFailoverMonitor(ticksToEngage: 1, ticksToRecover: 2)
+    _ = feed(&offline, n: 1)
+    check("进程退出后残留的样本不能触发恢复",
+          feed(&offline, n: 2, running: false, traffic: true, live: true), .none)
+    _ = feed(&offline, n: 1, traffic: true, live: true)
+    offline.reset()
+    check("换会话不继承恢复计数", feed(&offline, n: 1, healthy: true, traffic: true, live: true), .none)
+    check("换会话后仍可重新接管", feed(&offline, n: 1), .engage)
+    m4.reset()
+    check("换会话不继承故障计数", feed(&m4, n: 1), .none)
+
     // ── 游戏没开：网络再不健康也不接管（2026-12-06 核心回归）──
     // 原缺陷现场：游戏没启动 → 采集仍在出帧（framesAdvanced 真）
     //   + 端口无包（!networkHealthy 真）+ 驾驶态 → 150 tick 后误降级到视觉。
@@ -180,7 +196,7 @@ func runNetworkFailoverSelfTest() -> Int32 {
     // ══════════════════════════════════════════════════════════════════════
     // 只验「路径字符串 → 是不是游戏本体」这层纯逻辑，**不枚举系统进程**
     //（自检约定：纯逻辑无 IO，不联网不碰游戏）。真实枚举在
-    // `GameProcessProbe.anyGameProcessRunning()`，只在主链路按 2 秒缓存调用。
+    // `GameProcessProbe.gamePID()`，只在主链路按 2 秒缓存调用。
     func checkGame(_ name: String, path: String, want: Bool) {
         let got = GameProcessProbe.isGameExecutable(path: path)
         if got == want { pass += 1; print("  ✅ \(name) → \(got)") }

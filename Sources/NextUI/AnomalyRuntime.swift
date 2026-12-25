@@ -44,19 +44,27 @@ public final class NXAnomalyRuntime {
 
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var tick = 0
-    private var equipReadTracker = NXEquipReadTracker()
-    private var charReadTracker = NXCharReadTracker()
+    @ObservationIgnored private var equipReadTracker = NXEquipReadTracker()
+    @ObservationIgnored private var charReadTracker = NXCharReadTracker()
+    @ObservationIgnored private var equipRevision: NXTableRevision?
+    @ObservationIgnored private var charRevision: NXTableRevision?
+    @ObservationIgnored private var lastStandaloneProbe = -Double.infinity
 
     public init() {}
 
     public func start() {
         guard timer == nil else { return }
         // 首次立即读通道，不等 slowProbe（否则刚创建的 UI 会短暂显示"未连接"）
+        pollPanelChannels()
+        pollESP()
+        schedulePoll()
+    }
+
+    // The command-line check has its own ESP reader. Do not start a timer or probe ESP twice.
+    package func pollPanelChannels() {
         pollUI()
         pollEquip()
         pollChar()
-        pollESP()
-        schedulePoll()
     }
 
     private func schedulePoll() {
@@ -77,6 +85,35 @@ public final class NXAnomalyRuntime {
     public func stop() {
         timer?.invalidate()
         timer = nil
+    }
+
+    // The v1 party and equipment headers share the same diagnostic fields.
+    // Read them on demand only; a waiting frame has no consumable payload.
+    package var pendingChannelDiagnostics: [String] {
+        func notReady(_ state: NXChannelState) -> Bool {
+            if case .waiting = state { return true }
+            if case .initFailed = state { return true }
+            return false
+        }
+        func detail(_ name: String, _ magic: UInt32, _ version: UInt32, _ size: Int) -> String? {
+            guard let p = NXShm.map(name: name, minSize: size) else { return nil }
+            defer { NXShm.unmap(p, size: size) }
+            guard nxU32(p, 0) == magic, nxU32(p, 4) == version, nxU32(p, 8) == size else { return nil }
+            let seq = nxU64(p, 32)
+            guard seq.isMultiple(of: 2) else { return nil }
+            OSMemoryBarrier()
+            let pid = nxU32(p, 28)
+            let error = nxU32(p, 60)
+            let text = UnsafeRawBufferPointer(start: p.advanced(by: 128), count: 256)
+            let message = String(decoding: text.prefix { $0 != 0 }, as: UTF8.self)
+            OSMemoryBarrier()
+            guard seq == nxU64(p, 32), error != 0 else { return nil }
+            return "\(name) pid=\(pid) seq=\(seq) error=\(error) detail=\(message.debugDescription)"
+        }
+        return [
+            notReady(charState) ? detail(NXCharProto.name, NXCharProto.magic, NXCharProto.version, NXCharProto.headerSize) : nil,
+            notReady(equipState) ? detail(NXEquipProto.name, NXEquipProto.magic, NXEquipProto.version, NXEquipProto.headerSize) : nil
+        ].compactMap { $0 }
     }
 
     deinit { timer?.invalidate() }
@@ -111,7 +148,24 @@ public final class NXAnomalyRuntime {
     // A missing channel is retried every second. Keep that retry invisible to
     // Observation until the state actually changes or stale content is cleared.
     private func pollESP() {
-        let next = NXEspProbe.readState()
+        // The app already polls ESP for the HUD. Only standalone clients need a second mapping.
+        let snapshot = Thread.isMainThread
+            ? MainActor.assumeIsolated { NXPanelHooks.shared.espStatusSnapshot?() } : nil
+        let next: NXESPState
+        if let snapshot {
+            if snapshot.displayEnabled, snapshot.channelMapped,
+               let age = snapshot.heartbeatAgeSeconds, !NXChannelTiming.isGone(age: age),
+               let count = snapshot.entityCount {
+                next = age > NXChannelTiming.staleAfter ? .stale(count: count) : .ready(count: count)
+            } else {
+                next = .missing
+            }
+        } else {
+            let now = NXClock.now
+            guard now - lastStandaloneProbe >= 0.2 else { return }
+            lastStandaloneProbe = now
+            next = NXEspProbe.readState()
+        }
         if espState != next { espState = next }
     }
 
@@ -133,7 +187,7 @@ public final class NXAnomalyRuntime {
                 break
             case .stale, .dataStale:
                 if uiState != st { uiState = st }
-            case .unavailable, .waiting, .gone, .incompatible:
+            case .unavailable, .waiting, .gone, .incompatible, .initFailed:
                 if !uiWindows.isEmpty { uiWindows = [] }
                 if uiDataAge != nil { uiDataAge = nil }
                 if uiState != st { uiState = st }
@@ -142,10 +196,14 @@ public final class NXAnomalyRuntime {
     }
 
     private func pollEquip() {
-        switch equipReadTracker.update(NXEquipReader.read()) {
+        let result = NXEquipReader.read(reusing: equipItems, revision: equipRevision)
+        switch equipReadTracker.update(result) {
         case .frame(let s):
             if equipCount != s.count { equipCount = s.count }
-            equipItems = s.items
+            if equipRevision != s.revision {
+                equipItems = s.items
+                equipRevision = s.revision
+            }
             if equipState != s.state { equipState = s.state }
             if s.generation != equipGeneration {
                 // 换代：整份快照作废重读（不做增量合并）
@@ -155,13 +213,14 @@ public final class NXAnomalyRuntime {
             if equipAttrErrors != s.attrErrors { equipAttrErrors = s.attrErrors }
             if equipTruncated != s.truncated { equipTruncated = s.truncated }
         case .drop(let st):
+            equipRevision = nil
             if equipCount != nil { equipCount = nil }
             switch st {
             case .invalidFrame, .dataStale:
                 if equipState != st { equipState = st }
             case .ready:
                 break
-            case .unavailable, .waiting, .gone, .incompatible, .stale:
+            case .unavailable, .waiting, .gone, .incompatible, .stale, .initFailed:
                 if !equipItems.isEmpty { equipItems = [] }
                 if equipDropped != 0 { equipDropped = 0 }
                 if equipAttrErrors != 0 { equipAttrErrors = 0 }
@@ -172,21 +231,26 @@ public final class NXAnomalyRuntime {
     }
 
     private func pollChar() {
-        switch charReadTracker.update(NXCharReader.read()) {
+        let result = NXCharReader.read(reusing: charRecords, revision: charRevision)
+        switch charReadTracker.update(result) {
         case .frame(let s):
-            charRecords = s.records
+            if charRevision != s.revision {
+                charRecords = s.records
+                charRevision = s.revision
+            }
             if charState != s.state { charState = s.state }
             if s.generation != charGeneration { charGeneration = s.generation }
             if charDropped != s.dropped { charDropped = s.dropped }
             if charNameErrors != s.nameErrors { charNameErrors = s.nameErrors }
             if charTruncated != s.truncated { charTruncated = s.truncated }
         case .drop(let st):
+            charRevision = nil
             switch st {
             case .invalidFrame:
                 if charState != st { charState = st }        // 保留上一帧（撕裂是瞬态）
             case .ready:
                 break
-            case .unavailable, .waiting, .gone, .incompatible, .stale, .dataStale:
+            case .unavailable, .waiting, .gone, .incompatible, .stale, .dataStale, .initFailed:
                 if !charRecords.isEmpty { charRecords = [] }
                 if charDropped != 0 { charDropped = 0 }
                 if charNameErrors != 0 { charNameErrors = 0 }

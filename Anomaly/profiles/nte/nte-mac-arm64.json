@@ -5,10 +5,10 @@
   "ue5.GObjects": {
    "module": "\u5f02\u73af",
    "section": ".text",
-   "pattern": "16 BB 08 B0 D6 82 2D 91 C9 26 40 B9 3F 01 08 6B 0D 01 00 54 09 3D 00 12 CA 0A 40 F9 08 FD 4D D3",
+   "pattern": "F7 12 09 90 F7 82 15 91 C8 0D 00 B4 19 00 80 52 18 00 80 52 1A 03 80 52 1B 01 80 52 14 01 40 F9",
    "resolve": {
     "kind": "direct",
-    "addend": 292949160
+    "addend": 304464456
    },
    "validators": [
     "address-in-module",
@@ -23,10 +23,10 @@
   "ue5.GWorld": {
    "module": "\u5f02\u73af",
    "section": ".text",
-   "pattern": "68 AB 07 B0 08 C1 22 91 19 01 40 F9 09 23 40 A9 E9 A3 02 A9 88 00 00 B4 08 21 00 91 29 00 80 52",
+   "pattern": "28 DB 07 F0 08 C1 0A 91 00 01 40 F9 C0 03 5F D6 E9 23 B9 6D FC 6F 01 A9 FA 67 02 A9 F8 5F 03 A9",
    "resolve": {
     "kind": "direct",
-    "addend": 257346424
+    "addend": 263614004
    },
    "validators": [
     "address-in-module",
@@ -41,10 +41,10 @@
   "ue5.FNamePool": {
    "module": "\u5f02\u73af",
    "section": ".text",
-   "pattern": "C0 C6 08 B0 00 00 3E 91 AD 05 00 94 28 00 80 52 88 B6 3C 39 C0 C6 08 B0 00 00 3E 91 E1 03 13 AA",
+   "pattern": "80 30 09 D0 00 00 04 91 E1 F4 FF 97 28 00 80 52 88 B6 02 39 02 00 80 52 7F 7E 00 A9 08 31 09 D0",
    "resolve": {
     "kind": "direct",
-    "addend": 294491408
+    "addend": 308354900
    },
    "validators": [
     "address-in-module",
@@ -60,10 +60,10 @@
   "ue5.GEngine": {
    "module": "\u5f02\u73af",
    "section": ".text",
-   "pattern": "F5 CC B2 97 B6 1E 40 F9 A8 12 40 F9 1F 01 00 F1 08 05 88 9A A8 12 00 F9 C8 11 08 F0 08 A1 29 91",
+   "pattern": "A8 91 07 90 08 A1 11 91 08 01 40 F9 08 45 46 F9 1F 01 00 EB 40 00 00 54 C0 03 5F D6 22 00 80 52",
    "resolve": {
     "kind": "direct",
-    "addend": 270776948
+    "addend": 253967052
    },
    "validators": [
     "address-in-module",
@@ -76,10 +76,10 @@
   "ue5.GFrameCounter": {
    "module": "\u5f02\u73af",
    "section": ".text",
-   "pattern": "48 CD 08 F0 08 21 14 91 08 01 40 F9 A9 C6 08 D0 2A 21 45 F9 34 D5 08 90 94 02 3B 91 1F 01 0A EB",
+   "pattern": "28 37 09 90 08 21 3C 91 08 01 40 F9 69 30 09 D0 2A 21 45 F9 14 3F 09 D0 94 02 01 91 1F 01 0A EB",
    "resolve": {
     "kind": "direct",
-    "addend": 295351444
+    "addend": 309218964
    },
    "validators": [
     "address-in-module",
@@ -156,7 +156,7 @@
   "ue5.AssetRegistry.GetDerivedClassNames": {
    "module": "\u5f02\u73af",
    "section": ".text",
-   "pattern": "00 A0 00 D1 ?? ?? ?? ?? FF C3 01 D1 F6 57 04 A9 F4 4F 05 A9 FD 7B 06 A9 FD 83 01 91 F4 03 01 AA F3 03 00 AA 28 BD 06 F0",
+   "pattern": "00 A0 00 D1 ?? ?? ?? ?? FF C3 01 D1 F6 57 04 A9 F4 4F 05 A9 FD 7B 06 A9 FD 83 01 91 F4 03 01 AA F3 03 00 AA 28 14 07 F0",
    "resolve": {
     "kind": "direct"
    },
@@ -171,7 +171,7 @@
   "ue5.FMemory.Free": {
    "module": "\u5f02\u73af",
    "section": ".text",
-   "pattern": "F4 4F BE A9 FD 7B 01 A9 FD 43 00 91 80 01 00 B4 F3 03 00 AA 34 CD 08 B0",
+   "pattern": "F4 4F BE A9 FD 7B 01 A9 FD 43 00 91 80 01 00 B4 F3 03 00 AA F4 36 09 D0",
    "resolve": {
     "kind": "direct"
    },
@@ -485,9 +485,9 @@
  "layout": {
   "controller.streamingSourceVtableOffset": 3224,
   "controller.controlRotation": 832,
-  "controller.getPlayerCharacterVtableOffset": 5408,
-  "character.setCustomIgnoreMoveInputVtableOffset": 4112,
-  "character.setCustomLimitInputVtableOffset": 4168,
+  "controller.getPlayerCharacterVtableOffset": 5448,
+  "character.setCustomIgnoreMoveInputVtableOffset": 4120,
+  "character.setCustomLimitInputVtableOffset": 4176,
   "world.gameInstance": 752,
   "world.levels": 656,
   "entities.maxCount": 32768,
@@ -497,7 +497,7 @@
   "controller.pawn": 776,
   "actor.rootComponent": 456,
   "sceneComponent.location": 280,
-  "sceneComponent.mobility": 244,
+  "sceneComponent.mobility": 435,
   "sceneComponent.boundsOrigin": 280,
   "sceneComponent.boundsExtent": 304,
   "farrayProperty.inner": 120,
@@ -517,19 +517,19 @@
   "fproperty.propertyLinkNext": 72,
   "fstructProperty.struct": 112,
   "level.actors": 160,
-  "macos.symbolAnchor.nte.ClientIgnoreGameAndUiInput": 195821084,
-  "macos.symbolAnchor.nte.HTAbilityCharacter.BroadcastCharacterOnDamaged": 156009944,
-  "macos.symbolAnchor.ue5.AActorProcessEvent": 63826176,
-  "macos.symbolAnchor.ue5.AssetRegistry.GetDerivedClassNames": 36331548,
+  "macos.symbolAnchor.nte.ClientIgnoreGameAndUiInput": 204904824,
+  "macos.symbolAnchor.nte.HTAbilityCharacter.BroadcastCharacterOnDamaged": 159448932,
+  "macos.symbolAnchor.ue5.AActorProcessEvent": 63840908,
+  "macos.symbolAnchor.ue5.AssetRegistry.GetDerivedClassNames": 36334296,
   "macos.symbolAnchor.ue5.FMemory.Free": 14096868,
-  "macos.symbolAnchor.ue5.FNamePool": 16063088,
-  "macos.symbolAnchor.ue5.GEngine": 39190516,
+  "macos.symbolAnchor.ue5.FNamePool": 16081324,
+  "macos.symbolAnchor.ue5.GEngine": 69867932,
   "macos.symbolAnchor.ue5.GFrameCounter": 14110836,
-  "macos.symbolAnchor.ue5.GObjects": 16731832,
-  "macos.symbolAnchor.ue5.GWorld": 52616504,
-  "macos.symbolAnchor.ue5.GameTick": 69381028,
-  "macos.symbolAnchor.ue5.ProcessEvent": 18962732,
-  "macos.symbolAnchor.ue5.StaticFindObject": 19119888,
+  "macos.symbolAnchor.ue5.GObjects": 19084056,
+  "macos.symbolAnchor.ue5.GWorld": 60216444,
+  "macos.symbolAnchor.ue5.GameTick": 69397136,
+  "macos.symbolAnchor.ue5.ProcessEvent": 18963768,
+  "macos.symbolAnchor.ue5.StaticFindObject": 19120924,
   "names.blockBits": 16,
   "names.blocksOffset": 208,
   "names.entryStride": 2,

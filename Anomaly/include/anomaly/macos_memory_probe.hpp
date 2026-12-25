@@ -139,6 +139,11 @@ struct CameraChainLayout {
     std::uintptr_t pov_rotation{};
     std::uintptr_t pov_fov{};
     bool camera_cache_offsets_present{};
+    // AController::Pawn（当前被本地玩家操控的 Actor）。相机链走到的
+    // PlayerController 再加这一跳就是「当前角色」——异环会把整支编队都实例化
+    // 为 AHTPlayerCharacter 常驻世界，区分「谁在被操控」只能靠这个指针。
+    // 缺键时 ReadActivePawnAddress 回退到按属性名反射。
+    std::uintptr_t controller_pawn{};
 };
 
 // 模块配置。全部来自 profile / 外部文件，代码里不给游戏地址默认值。
@@ -162,6 +167,11 @@ struct ProbeConfig {
     std::vector<std::pair<std::uintptr_t, std::string>> class_vtables;
     // 对象扫描上限，防止把进程拖死（实测扫 2GB 会被系统 kill）。
     std::uint32_t max_objects_to_scan{2000000};
+    // vptr 轮转校验步长 N：每个扫描周期只校验缓存命中的 1/N（默认 8，5Hz 下
+    // 每条目约 1.6s 轮到一次完整重验）。地址复用会立即失配重读；代次切换
+    // 清空缓存回到全量。这是扫描策略参数而非游戏布局偏移，与
+    // max_objects_to_scan 同类，允许代码默认值。
+    std::uint32_t scan_validation_stride{8};
 };
 
 // 探测模块主体。构造不读内存；Initialize 之后才可以查询。
@@ -259,6 +269,14 @@ public:
     // 全程走属性名（引擎类型定义，稳定），不硬编码任何结构体偏移。
     // 任一跳失败返回 false 并填写 reason（不猜、不返回半有效值）。
     bool ReadCameraView(CameraView& out, std::string* reason = nullptr) const;
+
+    // 沿与相机链相同的前三跳（GWorld -> GameInstance -> LocalPlayer ->
+    // PlayerController）再读 controller.pawn，返回当前被本地玩家操控的
+    // Pawn 地址。这是「编队 4 个 AHTPlayerCharacter 里谁在被操控」的唯一
+    // 可靠判据（游戏自身语义：AHTPlayerController::GetPlayerCharacter）。
+    // 任一跳失败返回 0，调用方应回退到旧行为（框全部 SELF 候选）而不是
+    // 用猜的指针过滤。
+    [[nodiscard]] std::uintptr_t ReadActivePawnAddress() const;
 
     // 读对象的世界坐标（Actor 的 RootComponent + RelativeLocation，或直接字段）。
     // 找不到坐标时返回 false，调用方应跳过该对象而不是画在 (0,0)。
